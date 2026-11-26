@@ -18,6 +18,7 @@ from cbrd_dup.text import error_codes, identifiers
 SCHEMA = "cubrid-jira-dup/candidates/1"
 METHOD = METHODS["hybrid"]
 ISSUE_KEY = re.compile(r"cbrd-(\d+)", re.IGNORECASE)
+OTHER_KEY = re.compile(r"([a-z][a-z0-9_]*)-\d+", re.IGNORECASE)
 MAX_SHARED = 8
 DRAFT_MAX_CHARS = 200_000
 # Loading a second onnxruntime session costs about 2 s, so a few new texts reuse the query's model.
@@ -43,8 +44,19 @@ def within(text: str, max_chars: int, what: str) -> str:
     return text
 
 
+def other_project_error(key: str, project: str) -> InputError:
+    return InputError(
+        f"{key} belongs to project {project}, but cubrid-jira-dup indexes only the public CBRD project. "
+        f"To check {project} issues, run a JIRA text search with read access to {project}, such as "
+        f'JQL `project = {project} AND text ~ "<key terms>" ORDER BY created DESC`. '
+        "To find related CBRD issues, give the draft file or --title instead of the key"
+    )
+
+
 def read_draft(path: Path, max_chars: int) -> Source:
     if not path.is_file():
+        if match := OTHER_KEY.fullmatch(str(path)):
+            raise other_project_error(str(path).upper(), match.group(1).upper())
         raise InputError(f"{path} is neither an issue key such as CBRD-12345 nor a readable file")
     try:
         text = path.read_text(encoding="utf-8")

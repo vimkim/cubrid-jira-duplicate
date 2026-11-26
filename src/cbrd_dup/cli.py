@@ -178,7 +178,8 @@ def sync_command(
 @app.command("candidate-find")
 def candidate_find_command(
     source: Annotated[
-        str | None, typer.Argument(help="A Markdown draft (first `# ` line is the title) or an issue key, CBRD-12345.")
+        str | None,
+        typer.Argument(help="A Markdown draft (first `# ` line is the title) or a CBRD issue key, CBRD-12345."),
     ] = None,
     title: Annotated[str | None, typer.Option("--title", help="The title; the body is read from stdin.")] = None,
     k: Annotated[int, typer.Option("-k", min=1, max=50, help="How many candidates to return.")] = 20,
@@ -191,6 +192,9 @@ def candidate_find_command(
     index_dir: IndexDirOption = None,
 ) -> None:
     """Suggest existing CBRD issues that a draft or an issue may duplicate. It suggests; it does not decide.
+
+    Only the public CBRD project is indexed. A key from another project, such as CUBRIDQA-1693, exits 2 with
+    a JQL text search to run through a JIRA client that can read that project.
 
     Exit 0 when the sync and the search complete, even with no candidates. Exit 2 on bad input or a failed sync.
     """

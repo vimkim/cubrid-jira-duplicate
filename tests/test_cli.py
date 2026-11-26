@@ -264,6 +264,8 @@ def test_text_output_lists_the_keys_in_rank_order(index):
         (["--title", "   "], "title is empty"),
         (["CBRD-404"], "not in the index"),
         (["no-such-draft.md"], "neither an issue key"),
+        (["CUBRIDQA-1693"], "CUBRIDQA-1693 belongs to project CUBRIDQA"),
+        (["cubridqa-1693"], "project = CUBRIDQA AND text ~"),
         (["CBRD-1", "-k", "0"], "-k"),
         (["CBRD-1", "-k", "51"], "-k"),
     ],
@@ -274,6 +276,14 @@ def test_bad_input_exits_2_with_a_message_and_no_search(index, embedder, args, m
     assert message in result.stderr
     assert result.stdout == ""
     assert embedder.calls == []
+
+
+def test_a_file_named_like_another_project_key_is_read_as_a_draft(index, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "CUBRIDQA-1693").write_text("# heap page latch\n\nbody", encoding="utf-8")
+    result = find(index, "CUBRIDQA-1693", "--no-sync", "--json")
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["query"]["source"] == "draft"
 
 
 def test_a_body_on_stdin_over_200000_characters_is_refused_before_any_search(index, embedder):
