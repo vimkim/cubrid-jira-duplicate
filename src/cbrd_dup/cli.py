@@ -12,7 +12,7 @@ from typing import Annotated
 
 import typer
 
-from cbrd_dup import corpus, evaluate, find, search
+from cbrd_dup import corpus, evaluate, find, search, sweep
 from cbrd_dup.embed import QUERY_THREADS, Embedder, EmbedError, FastEmbedder, default_threads, query_threads
 from cbrd_dup.index import Index, default_index_dir
 from cbrd_dup.jira import JiraClient, JiraError
@@ -86,6 +86,10 @@ def make_embedder(index: Index, threads: int | None) -> Embedder:
 
 def progress(message: str) -> None:
     typer.echo(message, err=True)
+
+
+def now_clock() -> datetime:
+    return datetime.now().astimezone()
 
 
 def require_gold(data: DataDir) -> None:
@@ -253,6 +257,92 @@ def candidate_find_command(
         typer.echo(json.dumps(document, ensure_ascii=False, indent=1))
     else:
         typer.echo(find.text_report(document), nl=False)
+    for error in document["errors"]:
+        typer.echo(f"error: {error}", err=True)
+    if not document["complete"]:
+        raise typer.Exit(2)
+
+
+@app.command("sweep")
+def sweep_command(
+    since: Annotated[
+        str | None,
+        typer.Option(
+            "--since",
+            help="Inclusive window start (YYYY-MM-DD, YYYY-MM-DD HH:MM, or ISO-8601; naive times use +0900). "
+            "Required on first run; later runs default to the stored checkpoint.",
+        ),
+    ] = None,
+    until: Annotated[
+        str | None,
+        typer.Option(
+            "--until",
+            help="Exclusive window end (same formats as --since; default: startup time).",
+        ),
+    ] = None,
+    k: Annotated[int, typer.Option("-k", min=1, max=50, help="How many candidates to return per target issue.")] = 20,
+    as_json: Annotated[bool, typer.Option("--json", help="Write one JSON document to stdout.")] = False,
+    out: Annotated[Path | None, typer.Option("--out", help="Write the report atomically to this path.")] = None,
+    no_sync: Annotated[
+        bool,
+        typer.Option("--no-sync", help="Search the index as it is, without asking JIRA (never advances checkpoint)."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Do not update sweep_checkpoint, sweep_reported, or sweep_retry."),
+    ] = False,
+    no_recency: Annotated[
+        bool,
+        typer.Option("--no-recency", help="Disable the recency boost when scoring candidates."),
+    ] = False,
+    threads: FindThreadsOption = None,
+    index_dir: IndexDirOption = None,
+) -> None:
+    """Check all CBRD issues created in [since, until) for potential duplicates (FR-7).
+
+    Searches every issue created in the window (including siblings created in the same window) plus any queued
+    retry keys, deduplicating undirected pairs across the batch and suppressing previously reported pairs.
+
+    The stored sweep_checkpoint advances to window end only when not --dry-run, not --no-sync, and all sync and
+    ranking steps complete without errors. Exit 0 when complete; exit 2 on input, embedding, or sync/ranking errors.
+    """
+    with Index(index_dir or default_index_dir()) as index:
+
+        def sync() -> corpus.SyncResult:
+            with jira_client(None) as client:
+                return corpus.sync(client, index, datetime.now(UTC))
+
+        def render(document: dict) -> str:
+            if as_json:
+                return json.dumps(document, ensure_ascii=False, indent=1) + "\n"
+            return sweep.text_report(document)
+
+        try:
+            document = sweep.sweep(
+                index,
+                since=since,
+                until=until,
+                k=k,
+                sync=None if no_sync else sync,
+                embedder=lambda: make_embedder(index, threads),
+                query_embedder=lambda: make_embedder(index, query_threads(threads)),
+                clock=now_clock,
+                progress=progress,
+                dry_run=dry_run,
+                no_recency=no_recency,
+                on_report=(lambda doc: write_text_atomic(out, render(doc))) if out is not None else None,
+            )
+        except find.InputError as err:
+            typer.echo(f"error: {err}", err=True)
+            raise typer.Exit(2) from err
+        except EmbedError as err:
+            typer.echo(f"error: embedding failed, sweep aborted: {err}", err=True)
+            raise typer.Exit(2) from err
+        except sqlite3.OperationalError as err:
+            typer.echo(f"error: {err}", err=True)
+            raise typer.Exit(2) from err
+
+    typer.echo(render(document), nl=False)
     for error in document["errors"]:
         typer.echo(f"error: {error}", err=True)
     if not document["complete"]:
