@@ -1,7 +1,7 @@
 [project]
-name = "cubrid-jira-duplicate-poc"
+name = "cubrid-jira-duplicate"
 version = "0.1.0"
-description = "PoC for a CBRD duplicate-issue checker: measurements and the package it grows into."
+description = "CBRD duplicate-issue checker: measurements and the package it grows into."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

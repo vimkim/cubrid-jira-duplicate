@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 import numpy as np
 from pydantic import BaseModel
@@ -23,6 +23,7 @@ from cbrd_dup.text import tokenize
 SCHEMA = "2"
 HOME_ENV = "CUBRID_JIRA_DUP_HOME"
 EMBED_CHUNK = 512
+KEY_CHUNK = 500
 Field = Literal["rows", "titles"]
 FIELDS: tuple[Field, ...] = ("rows", "titles")
 
@@ -130,10 +131,18 @@ class Postings:
         empty = np.zeros(0, np.int32)
         for field in FIELDS:
             table = f"{field}_postings"
+            added = self.added[field]
             if self.rebuild:
                 self.db.execute(f"delete from {table}")
+                batch = [
+                    (term, np.asarray(new_docs, np.int32).tobytes(), np.asarray(new_tfs, np.int32).tobytes())
+                    for term, (new_docs, new_tfs) in added.items()
+                    if len(new_docs)
+                ]
+                if batch:
+                    self.db.executemany(f"insert or replace into {table} values (?, ?, ?)", batch)
+                continue
             removed = np.fromiter(self.removed[field], np.int32)
-            added = self.added[field]
             for term in self.touched[field] | added.keys():
                 found = self.db.execute(f"select docs, tfs from {table} where term = ?", (term,)).fetchone()
                 docs, tfs = (np.frombuffer(blob, np.int32) for blob in found) if found else (empty, empty)
@@ -157,6 +166,12 @@ class Index:
         self.raw = root / "raw"
         self._db: sqlite3.Connection | None = None
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
     def exists(self) -> bool:
         return self.path.exists() and self.state() is not None
 
@@ -164,12 +179,15 @@ class Index:
     def db(self) -> sqlite3.Connection:
         if self._db is None:
             self.root.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(self.path)
+            db = sqlite3.connect(self.path, timeout=30.0)
+            db.execute("pragma busy_timeout = 30000")
             if schema_of(db) not in (None, SCHEMA):
                 db.close()
-                for path in (self.path, self.path.with_name(self.path.name + "-journal")):
-                    path.unlink(missing_ok=True)
-                db = sqlite3.connect(self.path)
+                for suffix in ("", "-journal", "-wal", "-shm"):
+                    self.path.with_name(self.path.name + suffix).unlink(missing_ok=True)
+                db = sqlite3.connect(self.path, timeout=30.0)
+                db.execute("pragma busy_timeout = 30000")
+            db.execute("pragma journal_mode = wal")
             db.execute("pragma synchronous = normal")
             with db:
                 db.executescript(TABLES)
@@ -283,18 +301,46 @@ class Index:
         self.db.execute("delete from titles where key = ?", (key,))
         self.db.execute("delete from issues where key = ?", (key,))
 
+    def prune(self, valid_keys: set[str]) -> int:
+        deleted = 0
+        with self.db:
+            postings = Postings(self.db, rebuild=False)
+            stale = [
+                (key, data)
+                for key, data in self.db.execute("select key, data from issues")
+                if key not in valid_keys
+            ]
+            for key, data in stale:
+                previous = Issue.model_validate_json(data)
+                row_ids = [
+                    row_id
+                    for (row_id,) in self.db.execute("select id from rows where key = ? order by ordinal", (key,))
+                ]
+                for row_id, row in zip(row_ids, rows(previous), strict=True):
+                    postings.remove("rows", row_id, tokenize(row.text))
+                postings.remove("titles", key_number(key), tokenize(previous.summary))
+                self._delete(key)
+                deleted += 1
+            if deleted:
+                postings.write()
+        return deleted
 
     def issues(self, keys: Iterable[str] | None = None) -> list[Issue]:
         if keys is None:
             found = self.db.execute("select data from issues order by number").fetchall()
-        else:
-            wanted = sorted(set(keys), key=key_number)
-            found = [
-                hit
-                for key in wanted
-                if (hit := self.db.execute("select data from issues where key = ?", (key,)).fetchone())
-            ]
-        return [Issue.model_validate_json(data) for (data,) in found]
+            return [Issue.model_validate_json(data) for (data,) in found]
+        wanted = sorted(set(keys), key=key_number)
+        if not wanted:
+            return []
+        by_key: dict[str, str] = {}
+        for start in range(0, len(wanted), KEY_CHUNK):
+            chunk = wanted[start : start + KEY_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            for key, data in self.db.execute(
+                f"select key, data from issues where key in ({placeholders})", chunk
+            ):
+                by_key[key] = data
+        return [Issue.model_validate_json(by_key[key]) for key in wanted if key in by_key]
 
     def snapshot(self) -> Snapshot:
         state = self.state()

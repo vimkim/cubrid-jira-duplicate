@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict
 
-from cbrd_dup.jira import KST, JiraClient, parse_created
+from cbrd_dup.jira import KST, JiraClient, JiraError, parse_created
 
 if TYPE_CHECKING:
     from cbrd_dup.index import Index, SyncState
@@ -100,14 +100,40 @@ def sync(client: JiraClient, index: "Index", now: datetime, full: bool = False) 
     index.record_attempt(now)
     raw_issues, total = client.search_all_counted(sync_jql(state), FIELDS)
 
-    errors = []
+    errors: list[str] = []
     if len(raw_issues) != total:
         errors.append(f"fetched {len(raw_issues)} issues but JIRA reported a total of {total}")
+    hydrated: list[dict] = []
     for raw in raw_issues:
         comment = raw["fields"].get("comment") or {}
-        returned = len(comment.get("comments", []))
-        if comment.get("total", returned) != returned:
-            errors.append(f"{raw['key']}: JIRA reported {comment['total']} comments but returned {returned}")
+        comments = list(comment.get("comments", []))
+        expected = comment.get("total", len(comments))
+        if expected > len(comments):
+            try:
+                extra = client.fetch_comments(raw["key"], start_at=len(comments))
+            except JiraError as err:
+                errors.append(f"{raw['key']}: failed to fetch remaining comments: {err}")
+            else:
+                comments.extend(extra)
+                raw = {
+                    **raw,
+                    "fields": {
+                        **raw["fields"],
+                        "comment": {**comment, "comments": comments},
+                    },
+                }
+                if len(comments) < expected:
+                    errors.append(f"{raw['key']}: JIRA reported {expected} comments but returned {len(comments)}")
+        elif expected != len(comments):
+            errors.append(f"{raw['key']}: JIRA reported {expected} comments but returned {len(comments)}")
+        hydrated.append(raw)
 
-    changed = index.apply(map(parse_issue, raw_issues), now, errors, replace_all=state is None)
+    changed = index.apply(map(parse_issue, hydrated), now, errors, replace_all=state is None)
     return SyncResult(index.state(), len(raw_issues), changed)
+
+
+def prune(client: JiraClient, index: "Index") -> tuple[int, list[str]]:
+    fetched, total = client.search_all_counted("project = CBRD ORDER BY key ASC", "key")
+    if len(fetched) != total:
+        return 0, [f"prune skipped: fetched {len(fetched)} keys but JIRA reported a total of {total}"]
+    return index.prune({raw["key"] for raw in fetched}), []

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -477,3 +478,109 @@ def test_the_real_embedder_reports_any_failure_as_an_embed_error(tmp_path, monke
 def test_find_help_says_the_query_uses_at_most_four_threads():
     result = runner.invoke(app, ["candidate-find", "--help"])
     assert "at most 4" in " ".join(result.output.split())
+
+
+def test_app_help_has_no_poc_branding():
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    assert "PoC" not in result.output
+
+
+def test_sync_and_candidate_find_pass_none_cache_dir(tmp_path, embedder, monkeypatch):
+    seen_cache_dirs = []
+    page = {"total": 1, "issues": [raw_issue("CBRD-1", at(0), summary="heap crash")]}
+
+    def fake_client(cache_dir=None):
+        seen_cache_dirs.append(cache_dir)
+        return JiraClient(
+            cache_dir,
+            refresh=True,
+            min_interval=0,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=page)),
+        )
+
+    monkeypatch.setattr(cli, "jira_client", fake_client)
+    idx_dir = tmp_path / "idx"
+    sync_res = runner.invoke(app, ["sync", "--index-dir", str(idx_dir)])
+    assert sync_res.exit_code == 0, sync_res.stderr
+    find_res = runner.invoke(
+        app, ["candidate-find", "--title", "heap", "--index-dir", str(idx_dir), "--json"], input=""
+    )
+    assert find_res.exit_code == 0, find_res.stderr
+    assert seen_cache_dirs == [None, None]
+    assert not (idx_dir / "raw").exists()
+
+
+def test_sync_prune_runs_only_without_full_and_exits_2_on_prune_error(tmp_path, embedder, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        jql = request.url.params["jql"]
+        if "updated >=" in jql:
+            return httpx.Response(200, json={"total": 0, "issues": []})
+        if request.url.params["fields"] == "key":
+            return httpx.Response(200, json={"total": 1, "issues": [{"key": "CBRD-2"}]})
+        return httpx.Response(200, json={"total": 1, "issues": [raw_issue("CBRD-2", at(1), summary="kept")]})
+
+    use_jira(monkeypatch, handler)
+    idx_dir = tmp_path / "idx"
+    with Index(idx_dir) as idx:
+        idx.apply([issue("CBRD-1", at(0), "gone"), issue("CBRD-2", at(1), "kept")], at(200), [], replace_all=True)
+
+    res = runner.invoke(app, ["sync", "--prune", "--index-dir", str(idx_dir)])
+    assert res.exit_code == 0, res.stderr
+    assert "pruned: 1" in res.stdout
+    with Index(idx_dir) as idx:
+        assert [i.key for i in idx.issues()] == ["CBRD-2"]
+
+    # --full ignores --prune (does not issue a separate key-only search or print pruned:).
+    full_requests = use_jira(monkeypatch, handler)
+    full_res = runner.invoke(app, ["sync", "--prune", "--full", "--index-dir", str(idx_dir)])
+    assert full_res.exit_code == 0, full_res.stderr
+    assert "pruned:" not in full_res.stdout
+    assert all(r.url.params["fields"] != "key" for r in full_requests)
+
+    # Prune error (total mismatch on key scan) exits 2.
+    def bad_prune_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["fields"] == "key":
+            items = [{"key": "CBRD-2"}] if request.url.params["startAt"] == "0" else []
+            return httpx.Response(200, json={"total": 5, "issues": items})
+        return httpx.Response(200, json={"total": 0, "issues": []})
+
+    use_jira(monkeypatch, bad_prune_handler)
+    bad = runner.invoke(app, ["sync", "--prune", "--index-dir", str(idx_dir)])
+    assert bad.exit_code == 2
+    assert "complete: no" in bad.stdout
+    assert "prune skipped" in bad.stderr
+
+
+def test_sync_exits_2_on_incomplete_sync_and_embed_error(tmp_path, embedder, monkeypatch):
+    def short_handler(request: httpx.Request) -> httpx.Response:
+        items = [raw_issue("CBRD-1", at(0), summary="heap")] if request.url.params["startAt"] == "0" else []
+        return httpx.Response(200, json={"total": 3, "issues": items})
+
+    use_jira(monkeypatch, short_handler)
+    idx_dir = tmp_path / "idx"
+    res = runner.invoke(app, ["sync", "--index-dir", str(idx_dir)])
+    assert res.exit_code == 2
+    assert "complete: no" in res.stdout
+
+    ok_page = {"total": 1, "issues": [raw_issue("CBRD-1", at(0), summary="heap")]}
+    use_jira(monkeypatch, lambda request: httpx.Response(200, json=ok_page))
+    monkeypatch.setattr(cli, "make_embedder", lambda index, threads: BrokenEmbedder())
+    embed_fail = runner.invoke(app, ["sync", "--index-dir", str(tmp_path / "idx2")])
+    assert embed_fail.exit_code == 2
+    assert "model download failed" in embed_fail.stderr
+
+
+def test_sqlite_operational_error_exits_2_in_sync_and_candidate_find(tmp_path, embedder, monkeypatch):
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Index, "state", boom)
+    idx_dir = tmp_path / "idx"
+    sync_res = runner.invoke(app, ["sync", "--index-dir", str(idx_dir)])
+    assert sync_res.exit_code == 2
+    assert "database is locked" in sync_res.stderr
+
+    find_res = runner.invoke(app, ["candidate-find", "--title", "heap", "--index-dir", str(idx_dir)], input="")
+    assert find_res.exit_code == 2
+    assert "database is locked" in find_res.stderr

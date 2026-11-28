@@ -1,9 +1,11 @@
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
 
-from cbrd_dup.jira import JiraClient, JiraError, cache_key, search_url
+from cbrd_dup.jira import JiraClient, JiraError, cache_key, parse_retry_after, search_url
 
 # The request behind data/raw/0dcefa628f217cf70b63239f704ac41517235b22.json, written by the old scripts.
 KNOWN_URL = (
@@ -181,3 +183,99 @@ def test_a_200_reply_that_is_not_a_json_object_is_a_jira_error_and_is_not_cached
         client.search(JQL, FIELDS)
     assert client.network == 1
     assert not (tmp_path / "raw").exists() or not list((tmp_path / "raw").iterdir())
+
+
+def test_none_cache_dir_skips_reading_and_writing_cache(tmp_path):
+    sleeps: list[float] = []
+    client = JiraClient(
+        None,
+        min_interval=0,
+        transport=httpx.MockTransport(ok),
+        sleep=sleeps.append,
+    )
+    with client:
+        assert client.search(JQL, FIELDS, 1000, 0) == (200, {"total": 0, "issues": []})
+        assert client.search(JQL, FIELDS, 1000, 0) == (200, {"total": 0, "issues": []})
+    assert (client.network, client.cache, sleeps) == (2, 0, [])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_atomic_cache_write_cleans_up_temp_file_on_error(tmp_path, monkeypatch):
+    def fail_replace(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("pathlib.Path.replace", fail_replace)
+    client, _ = make_client(tmp_path, ok)
+    with client, pytest.raises(OSError, match="disk full"):
+        client.search(JQL, FIELDS, 1000, 0)
+    assert list((tmp_path / "raw").iterdir()) == []
+
+
+def test_parse_retry_after_supports_seconds_http_date_and_clamping():
+    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    assert parse_retry_after(None, now=now) is None
+    assert parse_retry_after("   ", now=now) is None
+    assert parse_retry_after("not-a-date", now=now) is None
+    assert parse_retry_after("12", now=now) == 12.0
+    assert parse_retry_after("-5", now=now) == 0.0
+    assert parse_retry_after("120", now=now) == 60.0
+    assert parse_retry_after(format_datetime(now + timedelta(seconds=15), usegmt=True), now=now) == 15.0
+    assert parse_retry_after(format_datetime(now - timedelta(seconds=10), usegmt=True), now=now) == 0.0
+    assert parse_retry_after(format_datetime(now + timedelta(seconds=180), usegmt=True), now=now) == 60.0
+
+
+def test_429_respects_retry_after_seconds_and_http_date(tmp_path):
+    future = format_datetime(datetime.now(UTC) + timedelta(seconds=20), usegmt=True)
+    responses = iter([
+        httpx.Response(429, headers={"Retry-After": "9"}),
+        httpx.Response(429, headers={"Retry-After": future}),
+        httpx.Response(429, headers={"Retry-After": "999"}),
+        httpx.Response(200, json={"total": 0, "issues": []}),
+    ])
+    client, sleeps = make_client(tmp_path, lambda request: next(responses))
+    with client:
+        assert client.search(JQL).status == 200
+    assert len(sleeps) == 3
+    assert sleeps[0] == 9.0
+    assert 15.0 <= sleeps[1] <= 21.0
+    assert sleeps[2] == 60.0
+
+
+def test_fetch_comments_paginates_and_retries(tmp_path):
+    calls: list[tuple[str, str, str]] = []
+    attempt = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt
+        attempt += 1
+        calls.append((request.url.path, request.url.params["startAt"], request.url.params["maxResults"]))
+        if attempt == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"})
+        start = int(request.url.params["startAt"])
+        if start == 1:
+            return httpx.Response(
+                200,
+                json={"startAt": 1, "maxResults": 2, "total": 4, "comments": [{"id": "2"}, {"id": "3"}]},
+            )
+        return httpx.Response(200, json={"startAt": 3, "maxResults": 2, "total": 4, "comments": [{"id": "4"}]})
+
+    client, sleeps = make_client(tmp_path, handler)
+    with client:
+        comments = client.fetch_comments("CBRD-10", start_at=1, max_results=2)
+    assert [c["id"] for c in comments] == ["2", "3", "4"]
+    assert sleeps == [3.0]
+    assert calls == [
+        ("/rest/api/2/issue/CBRD-10/comment", "1", "2"),
+        ("/rest/api/2/issue/CBRD-10/comment", "1", "2"),
+        ("/rest/api/2/issue/CBRD-10/comment", "3", "2"),
+    ]
+
+
+def test_fetch_comments_validates_response_and_stops_on_empty_page(tmp_path):
+    client, _ = make_client(tmp_path, lambda request: httpx.Response(200, json={"total": 5}))
+    with client, pytest.raises(JiraError, match="missing 'comments' list"):
+        client.fetch_comments("CBRD-10")
+
+    empty_client, _ = make_client(tmp_path, lambda request: httpx.Response(200, json={"total": 5, "comments": []}))
+    with empty_client:
+        assert empty_client.fetch_comments("CBRD-10", start_at=1) == []

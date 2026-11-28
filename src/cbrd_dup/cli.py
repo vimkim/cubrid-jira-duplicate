@@ -1,6 +1,7 @@
 """The `cubrid-jira-dup` command line."""
 
 import json
+import sqlite3
 import sys
 import time
 from collections.abc import Iterator
@@ -27,7 +28,7 @@ from cbrd_dup.store import DataDir, read_jsonl, write_text_atomic
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="Duplicate-issue checker PoC for the CBRD JIRA project (CBRD-27978).",
+    help="Duplicate-issue checker for the CBRD JIRA project (CBRD-27978).",
 )
 measure = typer.Typer(
     no_args_is_help=True,
@@ -75,7 +76,7 @@ def jira_session(data_dir: Path, refresh: bool) -> Iterator[tuple[JiraClient, Da
         raise typer.Exit(1) from err
 
 
-def jira_client(cache_dir: Path) -> JiraClient:
+def jira_client(cache_dir: Path | None = None) -> JiraClient:
     return JiraClient(cache_dir, refresh=True)
 
 
@@ -154,25 +155,42 @@ def sync_command(
     full: Annotated[
         bool, typer.Option("--full", help="Refetch every issue and drop the ones JIRA no longer shows.")
     ] = False,
+    prune: Annotated[
+        bool, typer.Option("--prune", help="Drop local issues that JIRA no longer returns (ignored with --full).")
+    ] = False,
     threads: ThreadsOption = None,
 ) -> None:
     """Copy the CBRD issues and comments into the local index (anonymous reads), then embed new text."""
-    index = Index(index_dir or default_index_dir())
     clock = time.perf_counter()
-    try:
-        with jira_client(index.raw) as client:
-            state, fetched, changed = corpus.sync(client, index, datetime.now(UTC), full)
-    except JiraError as err:
-        typer.echo(f"error: {err}", err=True)
-        raise typer.Exit(1) from err
-    fetched_s = time.perf_counter() - clock
-    embedded = index.embed_pending(make_embedder(index, threads), progress)
-    typer.echo(f"index: {index.root}")
-    typer.echo(f"issues: {state.issues} (fetched {fetched}, changed {changed}) in {fetched_s:.1f}s")
-    typer.echo(f"embedded: {embedded} texts in {time.perf_counter() - clock - fetched_s:.1f}s")
-    typer.echo(f"complete: {'yes' if state.complete else 'no'}")
-    for error in state.errors:
-        typer.echo(f"error: {error}", err=True)
+    pruned = 0
+    prune_errors: list[str] = []
+    with Index(index_dir or default_index_dir()) as index:
+        try:
+            with jira_client(None) as client:
+                state, fetched, changed = corpus.sync(client, index, datetime.now(UTC), full)
+                if prune and not full:
+                    pruned, prune_errors = corpus.prune(client, index)
+                    if pruned:
+                        state = index.state()
+            fetched_s = time.perf_counter() - clock
+            embedded = index.embed_pending(make_embedder(index, threads), progress)
+        except JiraError as err:
+            typer.echo(f"error: {err}", err=True)
+            raise typer.Exit(1) from err
+        except (sqlite3.OperationalError, EmbedError) as err:
+            typer.echo(f"error: {err}", err=True)
+            raise typer.Exit(2) from err
+        complete = state.complete and not prune_errors
+        typer.echo(f"index: {index.root}")
+        typer.echo(f"issues: {state.issues} (fetched {fetched}, changed {changed}) in {fetched_s:.1f}s")
+        if prune and not full:
+            typer.echo(f"pruned: {pruned}")
+        typer.echo(f"embedded: {embedded} texts in {time.perf_counter() - clock - fetched_s:.1f}s")
+        typer.echo(f"complete: {'yes' if complete else 'no'}")
+        for error in [*state.errors, *prune_errors]:
+            typer.echo(f"error: {error}", err=True)
+        if not complete:
+            raise typer.Exit(2)
 
 
 @app.command("candidate-find")
@@ -198,30 +216,32 @@ def candidate_find_command(
 
     Exit 0 when the sync and the search complete, even with no candidates. Exit 2 on bad input or a failed sync.
     """
-    index = Index(index_dir or default_index_dir())
+    with Index(index_dir or default_index_dir()) as index:
+        def sync() -> corpus.SyncResult:
+            with jira_client(None) as client:
+                return corpus.sync(client, index, datetime.now(UTC))
 
-    def sync() -> corpus.SyncResult:
-        with jira_client(index.raw) as client:
-            return corpus.sync(client, index, datetime.now(UTC))
-
-    try:
-        query = find.parse_source(source, title, sys.stdin.read, max_chars)
-        document = find.find(
-            index,
-            query,
-            k,
-            sync=None if no_sync else sync,
-            embedder=lambda: make_embedder(index, threads),
-            query_embedder=lambda: make_embedder(index, query_threads(threads)),
-            clock=lambda: datetime.now().astimezone(),
-            progress=progress,
-        )
-    except find.InputError as err:
-        typer.echo(f"error: {err}", err=True)
-        raise typer.Exit(2) from err
-    except EmbedError as err:
-        typer.echo(f"error: embedding failed, no search was run: {err}", err=True)
-        raise typer.Exit(2) from err
+        try:
+            query = find.parse_source(source, title, sys.stdin.read, max_chars)
+            document = find.find(
+                index,
+                query,
+                k,
+                sync=None if no_sync else sync,
+                embedder=lambda: make_embedder(index, threads),
+                query_embedder=lambda: make_embedder(index, query_threads(threads)),
+                clock=lambda: datetime.now().astimezone(),
+                progress=progress,
+            )
+        except find.InputError as err:
+            typer.echo(f"error: {err}", err=True)
+            raise typer.Exit(2) from err
+        except EmbedError as err:
+            typer.echo(f"error: embedding failed, no search was run: {err}", err=True)
+            raise typer.Exit(2) from err
+        except sqlite3.OperationalError as err:
+            typer.echo(f"error: {err}", err=True)
+            raise typer.Exit(2) from err
     if as_json:
         typer.echo(json.dumps(document, ensure_ascii=False, indent=1))
     else:
@@ -250,29 +270,29 @@ def eval_candidates_command(
         )
     if mask not in evaluate.MASKS:
         raise typer.BadParameter(f"unknown mask {mask!r}; choose from {', '.join(evaluate.MASKS)}", param_hint="--mask")
-    index = Index(index_dir or default_index_dir())
-    data = DataDir(data_dir)
-    require_gold(data)
-    if not index.exists():
-        typer.echo(f"error: no index in {index.root}; run `cubrid-jira-dup sync` first.", err=True)
-        raise typer.Exit(1)
-    chosen = search.METHODS[method]
-    embedder = make_embedder(index, threads) if chosen.dense else None
-    if embedder is not None and (index.pending() or index.model() != embedder.model_id):
-        message = f"error: {index.root} lacks {embedder.model_id} vectors; run `cubrid-jira-dup sync` first."
-        typer.echo(message, err=True)
-        raise typer.Exit(1)
-    issues = index.issues()
-    by_key = {i.key: i for i in issues}
-    pairs = read_jsonl(data.gold, GoldPair)
-    baseline = read_jsonl(data.baseline, BaselineResult) if data.baseline.exists() else []
-    snapshot = index.snapshot()
+    with Index(index_dir or default_index_dir()) as index:
+        data = DataDir(data_dir)
+        require_gold(data)
+        if not index.exists():
+            typer.echo(f"error: no index in {index.root}; run `cubrid-jira-dup sync` first.", err=True)
+            raise typer.Exit(1)
+        chosen = search.METHODS[method]
+        embedder = make_embedder(index, threads) if chosen.dense else None
+        if embedder is not None and (index.pending() or index.model() != embedder.model_id):
+            message = f"error: {index.root} lacks {embedder.model_id} vectors; run `cubrid-jira-dup sync` first."
+            typer.echo(message, err=True)
+            raise typer.Exit(1)
+        issues = index.issues()
+        by_key = {i.key: i for i in issues}
+        pairs = read_jsonl(data.gold, GoldPair)
+        baseline = read_jsonl(data.baseline, BaselineResult) if data.baseline.exists() else []
+        snapshot = index.snapshot()
 
-    searcher = search.Searcher(index, chosen, embedder)
-    sides = evaluate.split(pairs)
-    queries = evaluate.eval_queries(pairs, by_key, evaluate.MASKS[mask])
-    run = evaluate.evaluate(searcher, queries, by_key, name=method)
-    typer.echo(evaluate.report(run, pairs, sides, baseline, snapshot, mask))
-    if out is not None:
-        document = evaluate.document(run, pairs, sides, baseline, snapshot, searcher.config | {"mask": mask})
-        write_text_atomic(out, json.dumps(document, ensure_ascii=False, indent=1) + "\n")
+        searcher = search.Searcher(index, chosen, embedder)
+        sides = evaluate.split(pairs)
+        queries = evaluate.eval_queries(pairs, by_key, evaluate.MASKS[mask])
+        run = evaluate.evaluate(searcher, queries, by_key, name=method)
+        typer.echo(evaluate.report(run, pairs, sides, baseline, snapshot, mask))
+        if out is not None:
+            document = evaluate.document(run, pairs, sides, baseline, snapshot, searcher.config | {"mask": mask})
+            write_text_atomic(out, json.dumps(document, ensure_ascii=False, indent=1) + "\n")

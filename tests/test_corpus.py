@@ -5,11 +5,11 @@ from datetime import UTC, datetime
 import httpx
 import numpy as np
 import pytest
-from factories import FakeEmbedder, at, comment, issue, raw_issue
+from factories import FakeEmbedder, at, comment, issue, raw_issue, stamp
 
 from cbrd_dup import corpus, index
 from cbrd_dup.corpus import parse_issue, rows
-from cbrd_dup.index import Index
+from cbrd_dup.index import Index, Postings
 from cbrd_dup.jira import JiraClient
 from cbrd_dup.search import METHODS, Searcher
 from cbrd_dup.text import tokenize
@@ -65,11 +65,29 @@ class FakeJira:
 
     def __init__(self):
         self.pages: dict[str, list[dict]] = {}
+        self.comments: dict[str, list[dict]] = {}
+        self.comment_errors: dict[str, int] = {}
         self.total: int | None = None
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path.endswith("/comment"):
+            key = request.url.path.split("/")[-2]
+            if status := self.comment_errors.get(key):
+                return httpx.Response(status, json={"error": "failed"})
+            items = self.comments.get(key, [])
+            start = int(request.url.params.get("startAt", "0"))
+            size = int(request.url.params.get("maxResults", "1000"))
+            return httpx.Response(
+                200,
+                json={
+                    "startAt": start,
+                    "maxResults": size,
+                    "total": len(items),
+                    "comments": items[start : start + size],
+                },
+            )
         params = request.url.params
         issues = self.pages[params["jql"]]
         start, size = int(params["startAt"]), int(params["maxResults"])
@@ -81,7 +99,7 @@ class FakeJira:
 
     @property
     def jqls(self) -> list[str]:
-        return [r.url.params["jql"] for r in self.requests]
+        return [r.url.params["jql"] for r in self.requests if "jql" in r.url.params]
 
 
 FULL = "project = CBRD ORDER BY key ASC"
@@ -340,11 +358,124 @@ def test_an_index_of_another_version_is_rebuilt_by_the_next_sync(tmp_path):
     )
     old.commit()
     old.close()
+    wal = tmp_path / "index.db-wal"
+    shm = tmp_path / "index.db-shm"
+    wal.write_text("stale wal", encoding="utf-8")
+    shm.write_text("stale shm", encoding="utf-8")
     idx = Index(tmp_path)
     assert not idx.exists()
+    assert not wal.exists() or wal.read_bytes() != b"stale wal"
+    assert not shm.exists() or shm.read_bytes() != b"stale shm"
     jira = FakeJira()
     jira.pages[FULL] = [raw_issue("CBRD-1", at(0), summary="heap")]
-    with jira.client(idx) as client:
+    with idx, jira.client(idx) as client:
         corpus.sync(client, idx, FIRST)
     assert jira.jqls == [FULL]
-    assert lexical(idx, "heap")[1].tolist() == [pytest.approx(lucene(1, 1, 1, 1, 1))]
+    with idx:
+        assert lexical(idx, "heap")[1].tolist() == [pytest.approx(lucene(1, 1, 1, 1, 1))]
+
+
+def test_sync_fetches_remaining_comments_without_marking_incomplete(tmp_path):
+    c1 = comment("1", "first comment", at(1))
+    c2 = comment("2", "second zebra comment", at(2))
+    c3 = comment("3", "third walrus comment", at(3))
+    raw = raw_issue("CBRD-1", at(0), comments=[c1], total=3, summary="heap")
+    jira = FakeJira()
+    jira.pages[FULL] = [raw]
+    jira.comments["CBRD-1"] = [
+        {"id": c.id, "created": stamp(c.created), "updated": stamp(c.updated), "body": c.body}
+        for c in (c1, c2, c3)
+    ]
+    with Index(tmp_path) as idx, jira.client(idx) as client:
+        result = corpus.sync(client, idx, FIRST)
+        assert result.state.complete
+        assert result.state.errors == []
+        stored = idx.issues(["CBRD-1"])[0]
+        assert [c.id for c in stored.comments] == ["1", "2", "3"]
+        assert np.count_nonzero(lexical(idx, "walrus")[0]) == 1
+        assert len(raw["fields"]["comment"]["comments"]) == 1
+
+
+def test_sync_handles_fetch_comments_jira_error_without_crashing(tmp_path):
+    jira = FakeJira()
+    jira.pages[FULL] = [
+        raw_issue("CBRD-1", at(0), comments=[comment("1", "hi", at(1))], total=3),
+        raw_issue("CBRD-2", at(2), summary="still saved"),
+    ]
+    jira.comment_errors["CBRD-1"] = 403
+    with Index(tmp_path) as idx, jira.client(idx) as client:
+        result = corpus.sync(client, idx, FIRST)
+        assert not result.state.complete
+        assert any("CBRD-1" in err and "HTTP 403" in err for err in result.state.errors)
+        assert keys(idx) == ["CBRD-1", "CBRD-2"]
+
+
+def test_corpus_prune_deletes_missing_issues_and_updates_postings(tmp_path):
+    jira = FakeJira()
+    jira.pages[FULL] = [
+        raw_issue("CBRD-1", at(0), summary="gone walrus", comments=[comment("1", "vanished", at(1))]),
+        raw_issue("CBRD-2", at(2), summary="kept heap"),
+    ]
+    with Index(tmp_path) as idx, jira.client(idx) as client:
+        corpus.sync(client, idx, FIRST)
+        jira.pages[FULL] = [{"key": "CBRD-2"}]
+        deleted, errors = corpus.prune(client, idx)
+        assert (deleted, errors) == (1, [])
+        assert keys(idx) == ["CBRD-2"]
+        assert not lexical(idx, "walrus")[1].any()
+        assert not lexical(idx, "vanished")[0].any()
+
+    fresh = Index(tmp_path / "fresh")
+    fresh.apply([issue("CBRD-2", at(2), "kept heap")], FIRST, [], replace_all=True)
+    with Index(tmp_path) as idx, fresh:
+        for words in ("kept", "heap", "walrus", "vanished"):
+            for got, want in zip(lexical(idx, words), lexical(fresh, words), strict=True):
+                assert got == pytest.approx(want)
+
+
+def test_corpus_prune_skips_deletion_on_incomplete_total(tmp_path):
+    jira = FakeJira()
+    jira.pages[FULL] = [raw_issue("CBRD-1", at(0)), raw_issue("CBRD-2", at(1))]
+    with Index(tmp_path) as idx, jira.client(idx) as client:
+        corpus.sync(client, idx, FIRST)
+        jira.pages[FULL] = [{"key": "CBRD-2"}]
+        jira.total = 2
+        deleted, errors = corpus.prune(client, idx)
+        assert deleted == 0
+        assert len(errors) == 1 and "total of 2" in errors[0]
+        assert keys(idx) == ["CBRD-1", "CBRD-2"]
+
+
+def test_index_wal_pragmas_and_context_manager(tmp_path):
+    with Index(tmp_path) as idx:
+        journal = idx.db.execute("pragma journal_mode").fetchone()[0]
+        busy = idx.db.execute("pragma busy_timeout").fetchone()[0]
+        sync_mode = idx.db.execute("pragma synchronous").fetchone()[0]
+        assert journal.lower() == "wal"
+        assert busy == 30000
+        assert sync_mode == 1  # NORMAL
+    assert idx._db is None
+
+
+def test_postings_rebuild_matches_incremental_over_existing_data(tmp_path):
+    with Index(tmp_path / "rebuild") as rebuilt, Index(tmp_path / "fresh") as fresh:
+        rebuilt.apply(CHANGES, FIRST, [], replace_all=True)
+        # Rebuilding over an already-populated DB exercises delete + executemany fast path.
+        rebuilt.apply(CHANGED, SECOND, [], replace_all=True)
+        fresh.apply(CHANGED, SECOND, [], replace_all=True)
+        for words in WORDS:
+            for got, want in zip(lexical(rebuilt, words), lexical(fresh, words), strict=True):
+                assert got == pytest.approx(want)
+        # Sanity-check Postings(rebuild=True) skips per-term SELECT by checking non-empty table contents.
+        assert rebuilt.db.execute("select count(*) from rows_postings").fetchone()[0] > 0
+        assert isinstance(Postings(rebuilt.db, rebuild=True), Postings)
+
+
+def test_batched_issues_lookup_over_500_keys_preserves_numeric_order(tmp_path):
+    batch = [issue(f"CBRD-{n}", at(n), f"summary {n}") for n in range(1, 605)]
+    with Index(tmp_path) as idx:
+        idx.apply(batch, FIRST, [], replace_all=True)
+        assert idx.issues([]) == []
+        requested = [f"CBRD-{n}" for n in range(604, 0, -1)] + ["CBRD-2", "CBRD-9999"]
+        got = idx.issues(requested)
+        assert [i.key for i in got] == [f"CBRD-{n}" for n in range(1, 605)]

@@ -1,4 +1,4 @@
-"""Tools for the CBRD duplicate-issue checker PoC (CBRD-27978)."""
+"""Tools for the CBRD duplicate-issue checker (CBRD-27978)."""
 
 import os
 
