@@ -26,7 +26,7 @@ cubrid-jira-dup candidate-find CBRD-27944 --no-sync -k 3
 | 2 | [CBRD-27925](https://jira.cubrid.org/browse/CBRD-27925) | `pending_deletes`, `oos_file.cpp` |
 | 3 | [CBRD-27872](https://jira.cubrid.org/browse/CBRD-27872) | `pending_deletes`, `swept_this_boot` |
 
-실제 출력에는 제목, URL, 유형, 상태, resolution, 생성 시각과 검색 신호도 포함된다. 기본 후보는 20개이며 `-k`로 1~50개를 요청한다. `--json`은 같은 결과를 JSON 문서 하나로 출력한다.
+실제 출력에는 제목, URL, 유형, 상태, resolution, 생성 시각, `fix_versions`·`parent_key`·`components`와 다섯 채널 순위(`lexical`, `semantic`, `title`, `title_semantic`, `stack`)를 포함한 검색 신호가 실린다. 기본 후보는 20개이며 `-k`로 1~50개를 요청한다. `--json`은 같은 결과를 JSON 문서 하나로 출력한다. `--no-recency`를 붙이면 생성 시각 근접도 가산점을 끈다.
 
 ## 평가 결과
 
@@ -58,15 +58,27 @@ cubrid-jira-dup candidate-find CBRD-27944
 
 ### 초안이나 제목으로 검색
 
-초안 파일은 첫 번째 `# ` 줄을 제목으로, 나머지를 본문으로 쓴다.
+초안 파일은 코드 블록(` ``` `, `~~~`) 밖의 첫 번째 `# ` 줄을 제목으로, 나머지를 본문으로 쓴다. 이슈 키 대신 JIRA browse URL을 그대로 넘겨도 키를 추출한다.
 
 ```bash
 cubrid-jira-dup candidate-find draft.md
+cubrid-jira-dup candidate-find https://jira.cubrid.org/browse/CBRD-27944
 cubrid-jira-dup candidate-find --title "loaddb가 느리다" < body.txt
-cubrid-jira-dup candidate-find draft.md --json > candidates.json
+cubrid-jira-dup candidate-find draft.md --no-recency --json > candidates.json
 ```
 
-`draft.md`나 `body.txt`는 검색할 이슈 내용으로 준비한다. 파일, 이슈 키, `--title` 중 한 가지 입력만 준다. 기존 이슈 키로 검색하면 그 이슈 자신은 후보에서 뺀다.
+`draft.md`나 `body.txt`는 검색할 이슈 내용으로 준비한다. 파일, 이슈 키(또는 browse URL), `--title` 중 한 가지 입력만 준다. 기존 이슈 키로 검색하면 그 이슈 자신은 후보에서 뺀다.
+
+### 사후 검사 (`sweep`)
+
+새로 등록된 이슈를 구간 `[--since, --until)` 단위로 일괄 검사하려면 `sweep`을 실행한다.
+
+```bash
+cubrid-jira-dup sweep --since "2026-11-28 00:00" --json > sweep.json
+cubrid-jira-dup sweep --out sweep.txt   # 두 번째 실행부터는 저장된 체크포인트부터 이어서 검사
+```
+
+같은 구간에 생성된 신규 이슈끼리도 서로 비교하며, 무방향 쌍(`pair_id`)으로 중복 보고를 억제한다. 동기화와 검색이 모두 완료된 경우에만 체크포인트가 앞으로 이동한다.
 
 ### 결과를 읽을 때
 
@@ -118,8 +130,8 @@ SQLite 인덱스 하나에 이슈 본문, 댓글, 제목과 벡터를 저장한�
 ## 현재 한계
 
 - 두 제목 중 한쪽에만 한글이 있는 32쌍의 recall@10은 0.469다. 임베딩 입력은 앞 4,000자로 자르고, 모델은 최대 512 토큰을 처리한다.
-- 증분 동기화는 비공개로 전환된 이슈를 알아채지 못한다. `sync --full`은 전체를 다시 받아 더 이상 보이지 않는 이슈를 제거한다.
-- 등록된 이슈를 일괄로 훑는 사후 검사와 이슈 작성 시 자동 검사는 아직 구현하지 않았다.
+- 일반 증분 동기화는 비공개·삭제된 이슈를 알아채지 못한다. `sync --prune`은 전체 키 목록만 가볍게 대조해 빠진 이슈를 지우고, `sync --full`은 전체를 다시 받아 갱신한다.
+- 이슈 작성 시 자동 차단 hook은 두지 않고, `cubrid-jira-issue-write` 스킬의 5단계에서 `cubrid-jira-dup` 검사를 실행해 보고하도록 연결했다.
 
 이 도구는 공개 JIRA를 익명으로 읽는다. JIRA에 링크·댓글·라벨을 쓰거나 등록을 막지 않으며, 초안을 외부 추론 서비스로 보내지 않는다. 임베딩은 로컬에서 계산한다.
 
@@ -127,10 +139,11 @@ SQLite 인덱스 하나에 이슈 본문, 댓글, 제목과 벡터를 저장한�
 
 | 문서 | 내용 |
 | --- | --- |
-| [상세 사용법](docs/usage.md) | 입력·옵션, 인덱스, 성능 측정 기록, 평가·근거 재계산 명령 |
+| [상세 사용법](docs/usage.md) | 입력·옵션, `sweep`, 인덱스, 성능 측정 기록, 평가·근거 재계산 명령 |
 | [요구사항](docs/requirements.md) | 지원 범위, 평가 방법, 합격 기준과 결정 기록 |
 | [근거 측정](docs/evidence.md) | 정답 쌍, JQL 기준선, 이슈 생성 시각·언어·생성량 |
 | [후보 검색 방식 비교](docs/candidate-search.md) | 검색 엔진·리랭커 비교와 선택 이유, recall의 한계 |
+| [검색 품질 개선 실험](docs/experiments/2026-11-28-retrieval-improvements.md) | 2026-11-28 신규 holdout·Gold v2 기반 다섯 가지 레버 통제 실험 |
 | [요구사항 리뷰](docs/reviews/requirements-review.md) | 독립 리뷰 17건과 근거 |
 
 ```bash

@@ -10,7 +10,8 @@ README에서 옮긴 옵션, 인덱스 설정, 검색 방식과 기존 측정 기
 
 - JIRA 공개 REST API를 로그인 없이 HTTPS로 읽어 로컬 인덱스를 갱신한다.
 - 후보 이슈를 기본 20개, `-k`로 1-50개까지 순위대로 낸다.
-- 후보마다 키, URL, 제목, 유형, 상태, resolution, 생성 시각, 그리고 그 후보를 올린 신호를 싣는다. 신호는 채널별 순위, 질의 시각보다 며칠 먼저 생성되었는지(나중이면 음수), 질의와 함께 나오는 식별자와 오류 코드다.
+- 후보마다 키, URL, 제목, 유형, 상태, resolution, 생성 시각, `fix_versions`, `parent_key`, `components`, 그리고 그 후보를 올린 신호를 싣는다. 신호는 채널별 순위(`lexical`, `semantic`, `title`, `title_semantic`, `stack`), 질의 시각보다 며칠 먼저 생성되었는지(나중이면 음수), 질의와 함께 나오는 식별자와 오류 코드다.
+- `sweep`으로 지정한 생성 시각 구간(`[--since, --until)`)의 신규 이슈를 일괄 검사해 무방향 쌍(`pair_id`) 보고서를 만들고 체크포인트를 관리한다.
 
 `candidate-find`는 다음을 하지 않는다.
 
@@ -23,17 +24,18 @@ README에서 옮긴 옵션, 인덱스 설정, 검색 방식과 기존 측정 기
 입력은 한 번에 하나만 준다. 둘을 함께 주거나 하나도 주지 않으면 검색하기 전에 코드 2로 끝난다. 초안 파일 전체나 표준 입력의 본문이 200,000자를 넘어도 검색하기 전에 코드 2로 끝난다(요구사항 FR-11). 한도는 `--max-chars`로 바꾼다.
 
 ```bash
-# 초안 Markdown. 첫 번째 `# ` 줄이 제목이고 나머지가 본문이다.
+# 초안 Markdown. 코드 블록(``` / ~~~) 밖의 첫 번째 `# ` 줄이 제목이고 나머지가 본문이다.
 cubrid-jira-dup candidate-find draft.md
 
-# 기존 이슈 키. 대소문자를 가리지 않고, 그 이슈 자신은 후보에서 뺀다.
+# 기존 이슈 키나 JIRA browse URL. 대소문자를 가리지 않고, 그 이슈 자신은 후보에서 뺀다.
 cubrid-jira-dup candidate-find CBRD-27516
+cubrid-jira-dup candidate-find https://jira.cubrid.org/browse/CBRD-27516
 
 # 제목은 인자로, 본문은 표준 입력으로 준다.
 cubrid-jira-dup candidate-find --title "loaddb가 느리다" < body.txt
 ```
 
-`--json`을 붙이면 표준 출력에 JSON 문서 하나만 쓴다. 진행 상황과 진단은 표준 오류로 간다. 스키마 이름은 `cubrid-jira-dup/candidates/1`이다.
+`--json`을 붙이면 표준 출력에 JSON 문서 하나만 쓴다. 진행 상황과 진단은 표준 오류로 간다. 스키마 이름은 `cubrid-jira-dup/candidates/1`이고, `timings_ms`에는 모델 로딩 시간(`model_load`)과 임베딩 추론 시간(`embed`)이 분리되어 기록된다. `--no-recency`를 주면 생성 시각 근접도 가산점을 끄고 순수 관련도 순위만 쓴다. 없는 CBRD 키는 임베딩 모델을 올리기 전에 즉시 실패한다.
 
 ```bash
 cubrid-jira-dup candidate-find draft.md --json > candidates.json
@@ -48,9 +50,25 @@ cubrid-jira-dup candidate-find draft.md --json > candidates.json
 
 `--no-sync`를 붙이면 JIRA에 묻지 않고 지금 인덱스로만 검색한다. 임베딩이 남아 있으면 로컬 인덱스를 갱신하며, 모델 파일이 없으면 내려받을 수 있다.
 
-## 첫 실행
+## 사후 검사 (`sweep`)
 
-인덱스가 없으면 `candidate-find`가 먼저 CBRD 이슈 전체를 받고, 본문과 댓글과 제목을 모두 임베딩한다. 이때 임베딩 모델 `intfloat/multilingual-e5-small`(약 470 MB)을 한 번 내려받는다. 그다음부터는 바뀐 이슈만 받고, 글이 바뀐 행만 다시 임베딩한다.
+`cubrid-jira-dup sweep`은 구간 `[since, until)`에 새로 생성된 모든 CBRD 이슈를 질의 이슈로 삼아 일괄 검사한다(요구사항 FR-7). 모델을 한 번만 올려 배치 전체를 처리하며, 같은 구간에 생성된 이슈끼리도 서로 비교한다.
+
+```bash
+# 첫 실행은 --since 필수(YYYY-MM-DD, YYYY-MM-DD HH:MM, 또는 ISO-8601; 시간대 생략 시 +0900)
+cubrid-jira-dup sweep --since "2026-11-28 00:00" --json --out sweep.json
+
+# 이후 실행은 직전 완료 체크포인트부터 실행 시각(--until 생략 시)까지 검사
+cubrid-jira-dup sweep --out sweep.txt
+```
+
+- `--dry-run`은 체크포인트(`sweep_checkpoint`), 보고 이력(`sweep_reported`), 재시도 대기열(`sweep_retry`)을 바꾸지 않는다.
+- `--no-sync`, `--no-recency`, `-k`, `--threads`, `--index-dir`를 지원한다. `--no-sync`이거나 동기화·랭킹 오류가 있으면 체크포인트는 전진하지 않으며 종료 코드 `2`로 끝난다.
+- JSON 스키마는 `cubrid-jira-dup/sweep/1`이다. 쌍은 작은 키 번호를 앞에 둔 무방향 `pair_id`로 한 번만 기록하며, 이미 보고된 `pair_id`는 다음 실행에서 억제된다.
+
+## 첫 실행과 동기화
+
+인덱스가 없으면 `candidate-find`가 먼저 CBRD 이슈 전체를 받고, 본문과 댓글과 제목을 모두 임베딩한다. 이때 임베딩 모델 `intfloat/multilingual-e5-small`(약 470 MB)을 한 번 내려받는다. 그다음부터는 바뀐 이슈만 받고, 글이 바뀐 행만 다시 임베딩한다. 검색 응답에 댓글이 잘린(`comment.total > returned`) 이슈는 개별 댓글 API를 이어 받아 채운다.
 
 2026-11-09에 개발 서버(논리 CPU 80개 중 0-39번, 다른 작업과 공유)에서 `cubrid-jira-dup sync --threads 16`으로 처음부터 만든 측정값이다. 모델은 이미 받아 둔 상태였다.
 
@@ -60,17 +78,18 @@ cubrid-jira-dup candidate-find draft.md --json > candidates.json
 
 그 뒤 `candidate-find CBRD-27944 --json`은 새 프로세스에서 3.4-3.8초(경과 4.2-4.6초, 사용자 CPU 3.8-4.3초)에 끝났다. 바뀐 이슈를 묻는 동기화가 약 0.4초, 인덱스를 읽는 데 0.2초, 모델을 올리고 질의를 임베딩하는 데 2.6-3.1초, 검색이 0.1-0.2초다. 모델을 올린 프로세스 안에서 질의를 이어서 돌리면 질의 임베딩이 중앙값 0.34초, 다섯 채널 검색과 결합이 중앙값 0.06초(p95 0.13초)다. 채널별로는 lexical BM25가 중앙값 46 ms(p95 112 ms), title과 stack BM25가 약 1 ms다.
 
-인덱스를 미리 만들거나 갱신하려면 `cubrid-jira-dup sync`를 실행한다. `sync --full`은 모든 이슈를 다시 받고, JIRA에서 더 이상 보이지 않는 이슈를 지운다. 증분 동기화는 바뀐 이슈만 받으므로, 익명으로 보이지 않게 바뀐 이슈를 알아채지 못하고 계속 후보로 낼 수 있다(요구사항 FR-8의 남은 일).
+인덱스를 미리 만들거나 갱신하려면 `cubrid-jira-dup sync`를 실행한다. `sync --prune`은 전체 본문을 다시 받지 않고 공개 키 목록만 대조해 삭제·비공개 전환된 이슈를 로컬 인덱스에서 지운다(`--full`과 함께 주면 `--full`이 전체 재구축을 수행한다). `sync`도 동기화가 불완전하거나 임베딩·DB 잠금 오류가 나면 코드 `2`로 끝난다.
 
 ## 인덱스와 모델 위치
 
 인덱스 디렉터리는 `--index-dir`로 정한다. 주지 않으면 `$CUBRID_JIRA_DUP_HOME`을 쓰고, 그것도 없으면 `~/.cache/cubrid-jira-dup`(`$XDG_CACHE_HOME`이 있으면 그 아래)을 쓴다. 디렉터리에는 다음이 있다.
 
-- `index.db`. 이슈, 검색 행과 벡터, 단어별 posting 목록, 동기화 상태를 담은 SQLite 파일 하나.
+- `index.db`. 이슈, 검색 행과 벡터, 단어별 posting 목록, 동기화·`sweep` 상태를 담은 SQLite 파일 하나(WAL 모드 및 `busy_timeout = 30000` 적용).
 - `models/`. 내려받은 임베딩 모델.
-- `raw/`. 마지막 동기화들의 JIRA 응답 원문.
 
-위 측정에서 `index.db`는 198 MB, `models/`는 465 MB, `raw/`는 97 MB였다. `index.db` 가운데 posting 목록은 행 쪽이 46 MB, 제목 쪽이 1.4 MB다.
+`sync`, `candidate-find`, `sweep`은 이제 인덱스 디렉터리에 `raw/` 캐시 파일을 쌓지 않는다(원문 응답 캐시는 `measure` 명령만 `--data-dir` 아래 `raw/`에 저장한다). 예전 버전이 남긴 `~/.cache/cubrid-jira-dup/raw/`가 있다면 직접 지워도 무방하다.
+
+위 측정에서 `index.db`는 198 MB, `models/`는 465 MB였다. `index.db` 가운데 posting 목록은 행 쪽이 46 MB, 제목 쪽이 1.4 MB다.
 
 ## 스레드
 
@@ -105,7 +124,7 @@ numpy의 OpenBLAS는 스레드 1개로 돈다. 그대로 두면 import할 때 CP
 
 채널마다 상위 200개를 가중 RRF(k = 10)로 합치고, 질의 시각 가까이에 생성된 이슈에 작은 가산점을 더한다. 점수가 같으면 키 번호가 작은 이슈가 앞선다. 이 조합은 정답 쌍의 조정용(dev) 절반에서 골랐다.
 
-출력 신호에는 lexical, semantic, title, stack 채널의 순위가 있다. title semantic 채널은 순위 결합에 쓰지만 후보별 출력 신호에는 포함하지 않는다.
+출력 신호에는 `lexical`, `semantic`, `title`, `title_semantic`, `stack` 채널의 순위가 모두 포함된다.
 
 질의 시각은 초안과 `--title` 입력이면 지금이다. 이슈 키 입력이면 그 이슈의 생성 시각이고, 그보다 조금 먼저 생성된 이슈와 조금 나중에 생성된 이슈가 똑같이 가깝다. JSON의 `query.time`이 질의 시각이고, `query.time_reference`가 그 기준(`now` 또는 `issue created`)이다. 평가는 질의보다 먼저 생성된 이슈만 검색하므로 이 규칙과 무관하다.
 
@@ -128,9 +147,10 @@ BM25는 방식을 고를 때 쓴 bm25s의 Lucene 식(k1 1.5, b 0.75)을 그대�
 ```bash
 cubrid-jira-dup sync --index-dir data/index
 cubrid-jira-dup eval candidates --index-dir data/index --method hybrid
+cubrid-jira-dup eval candidates --index-dir data/index --gold data/gold-pairs-v2.jsonl --errors
 ```
 
-`--method bm25`는 lexical 채널만 쓰는 기준선이다. 평가 질의는 질의 이슈의 제목과 설명만 쓰고, 질의 이슈보다 먼저 생성된 이슈와 그 시각 이전에 쓰거나 고친 댓글만 검색한다(요구사항 7.2). 질의 텍스트의 `CBRD-<숫자>` 키와 `cbrd_27516`, `db25833`처럼 이슈 번호를 담은 식별자는 가린다. 초안이 원본을 이미 알면 검색할 필요가 없기 때문이다. `--mask keys`는 `CBRD-<숫자>`만 가린다. `candidate-find`는 아무것도 가리지 않는다.
+`--gold`로 다른 정답 쌍 파일을 고를 수 있고, `--errors`를 붙이면 `rank > 10` 미적중 쌍의 채널별 순위 오류 분석 표를 함께 출력한다. `--method bm25`는 lexical 채널만 쓰는 기준선이다. 평가 질의는 질의 이슈의 제목과 설명만 쓰고, 질의 이슈보다 먼저 생성된 이슈와 그 시각 이전에 쓰거나 고친 댓글만 검색한다(요구사항 7.2). 질의 텍스트의 `CBRD-<숫자>` 키와 `cbrd_27516`, `db25833`처럼 이슈 번호를 담은 식별자는 가린다. 초안이 원본을 이미 알면 검색할 필요가 없기 때문이다. `--mask keys`는 `CBRD-<숫자>`만 가린다. `candidate-find`는 아무것도 가리지 않는다.
 
 ## 수치 다시 계산하기
 
@@ -140,6 +160,7 @@ cubrid-jira-dup eval candidates --index-dir data/index --method hybrid
 just sync
 cubrid-jira-dup measure corpus
 cubrid-jira-dup measure gold
+cubrid-jira-dup measure gold-v2
 cubrid-jira-dup measure probe
 cubrid-jira-dup measure baseline
 cubrid-jira-dup measure gold-stats
@@ -163,12 +184,13 @@ just sync    # 설치된 cubrid-jira-dup을 현재 소스로 갱신한다(just i
 - `jira.py`는 JIRA 접근(익명 조회, 요청 간격, 재시도, 원문 캐시)을 모두 맡는다.
 - `corpus.py`는 이슈 타입과 검색 행을 정의하고 동기화를 한다. `index.py`는 `index.db`를 읽고 쓴다.
 - `embed.py`는 e5-small 임베딩을 맡는다. 테스트는 가짜 임베더를 넣는다.
-- `search.py`는 검색 방식, `find.py`는 `candidate-find`, `evaluate.py`는 recall 평가다.
+- `search.py`는 검색 방식, `find.py`는 `candidate-find`, `sweep.py`는 `sweep`(FR-7 사후 검사), `evaluate.py`는 recall 평가다.
 - `measure/`에는 근거 측정 명령이 있다.
 
 ## 데이터
 
-- `data/gold-pairs.jsonl`. `resolution = Duplicate`로 닫힌 CBRD 이슈에서 뽑은 312쌍.
+- `data/gold-pairs.jsonl`. `resolution = Duplicate`로 닫힌 CBRD 이슈에서 뽑은 312쌍(2026-11-06 기준).
+- `data/gold-pairs-v2.jsonl`. `resolution = Duplicate` 외에 다른 해결 상태·미해결 이슈의 `Duplicate` 링크까지 포함한 440쌍(2026-11-28 기준).
 - `data/baseline-results.jsonl`. 현재 JQL 검색으로 정답 쌍을 찾은 결과.
 
 두 파일의 내용은 모두 공개 JIRA 이슈에서 왔다.
