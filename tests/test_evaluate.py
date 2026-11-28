@@ -276,3 +276,61 @@ def test_the_query_bootstrap_is_reproducible_and_tight_when_every_query_hits():
     assert evaluate.bootstrap_interval([(2, 2), (1, 1), (3, 3)]) == (1.0, 1.0)
     mixed = [(1, 2), (0, 1), (3, 3), (0, 2)]
     assert evaluate.bootstrap_interval(mixed) == evaluate.bootstrap_interval(mixed)
+
+
+def test_evaluate_captures_channel_ranks_when_searcher_supports_rank(corpus):
+    issues, by_key = corpus
+    queries = {QUERY_KEY: Query("x", "", QUERY_TIME, QUERY_KEY)}
+    plain = evaluate.evaluate(Fixed(["CBRD-1"]), queries, by_key)
+    assert plain.channel_ranks == {}
+
+    class RankedSearcher:
+        def rank(self, query, k):
+            from cbrd_dup.search import Ranking
+
+            return Ranking(["CBRD-1"], {"L": {"CBRD-1": 2}, "D": {"CBRD-1": 5}})
+
+    rich = evaluate.evaluate(RankedSearcher(), queries, by_key)
+    assert rich.channel_ranks == {QUERY_KEY: {"L": {"CBRD-1": 2}, "D": {"CBRD-1": 5}}}
+
+
+def test_error_report_lists_missed_pairs_channel_ranks_and_summary():
+    pairs = [
+        pair("CBRD-100", "CBRD-1", "2026-02-10T10:00:00.000+0900", candidate_created="2026-02-08T10:00:00.000+0900"),
+        pair(
+            "CBRD-101",
+            "CBRD-2",
+            "2026-02-10T10:00:00.000+0900",
+            candidate_created="2025-01-01T10:00:00.000+0900",
+            provenance="comment_mention",
+            duplicate_summary_hangul=True,
+        ),
+        pair("CBRD-102", "CBRD-3", "2026-02-10T10:00:00.000+0900"),
+        pair("CBRD-103", "CBRD-4", "2026-02-10T10:00:00.000+0900", candidate_before_duplicate=False),
+    ]
+    sides = {"CBRD-100": "test", "CBRD-101": "dev", "CBRD-102": "test"}
+    run = Run(
+        "hybrid",
+        {
+            "CBRD-100": ["x"] * 12 + ["CBRD-1"],
+            "CBRD-101": ["x"] * 20,
+            "CBRD-102": ["CBRD-3"],
+        },
+        {"CBRD-100": 1.0, "CBRD-101": 1.0, "CBRD-102": 1.0},
+        channel_ranks={
+            "CBRD-100": {"L": {"CBRD-1": 15}, "D": {"CBRD-1": 40}, "S": {"CBRD-1": 3}},
+            "CBRD-101": {},
+        },
+    )
+    text = evaluate.error_report(run, pairs, sides)
+    assert "## Missed pairs (rank > 10)" in text
+    assert "| test | CBRD-100 | CBRD-1 | 13 | duplicate_link | N | 2.0 | 15 | 40 | - | - | 3 |" in text
+    assert "| dev | CBRD-101 | CBRD-2 | - | comment_mention | Y | 405.0 | - | - | - | - | - |" in text
+    assert "CBRD-102" not in text
+    assert "CBRD-103" not in text
+    assert "- total missed: 2/3 (test 1/2, dev 1/1); rank 11-20: 1, unranked (>20): 1" in text
+    assert "- cross-language summary: xlang=Y 1, xlang=N 1" in text
+    assert "in >=1 channel (fusion/ranking loss): 1, in 0 channels (candidate-generation loss): 1" in text
+
+    empty = evaluate.error_report(Run("hybrid", {"CBRD-102": ["CBRD-3"]}, {}), [pairs[2]], {"CBRD-102": "test"})
+    assert "No missed pairs out of 1 earlier pairs." in empty

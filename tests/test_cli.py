@@ -30,7 +30,7 @@ def test_help_lists_measure():
     assert "measure" in result.output
 
 
-@pytest.mark.parametrize("name", ["corpus", "gold", "probe", "baseline", "gold-stats", "volume"])
+@pytest.mark.parametrize("name", ["corpus", "gold", "gold-v2", "probe", "baseline", "gold-stats", "volume"])
 def test_every_measure_command_takes_data_dir(name):
     result = runner.invoke(app, ["measure", name, "--help"])
     assert result.exit_code == 0
@@ -76,6 +76,62 @@ def test_gold_runs_from_the_cache_with_zero_network_requests(gold_issues, tmp_pa
     assert (tmp_path / "gold-pairs.jsonl").read_text(encoding="utf-8").count("\n") == 4
 
 
+def test_gold_v2_runs_from_the_cache_with_zero_network_requests(gold_issues, tmp_path):
+    cache = DataDir(tmp_path).raw
+    dups = gold_issues["duplicates"]
+    all_issues = [
+        *dups,
+        *[
+            {
+                "key": c["key"],
+                "fields": c["fields"] | {"status": {"name": "Open"}, "issuelinks": []},
+            }
+            for c in gold_issues["candidates"]
+        ],
+        {
+            "key": "CBRD-500",
+            "fields": {
+                "summary": "open orig",
+                "created": "2024-07-01T10:00:00.000+0900",
+                "issuetype": {"name": "Bug"},
+                "status": {"name": "Open"},
+                "resolution": None,
+                "issuelinks": [
+                    {
+                        "type": {"name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates"},
+                        "inwardIssue": {"key": "CBRD-501"},
+                    }
+                ],
+            },
+        },
+        {
+            "key": "CBRD-501",
+            "fields": {
+                "summary": "open dup",
+                "created": "2024-07-05T10:00:00.000+0900",
+                "issuetype": {"name": "Bug"},
+                "status": {"name": "Open"},
+                "resolution": None,
+                "issuelinks": [
+                    {
+                        "type": {"name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates"},
+                        "outwardIssue": {"key": "CBRD-500"},
+                    }
+                ],
+            },
+        },
+    ]
+    seed_cache(cache, gold.DUP_JQL, gold.DUP_FIELDS, {}, dups)
+    seed_cache(cache, gold.ALL_LINKS_JQL, gold.LINK_SCAN_FIELDS, {}, all_issues)
+    seed_cache(cache, "key in (CBRD-9999) ORDER BY key ASC", gold.CAND_FIELDS, {"validateQuery": "false"}, [])
+    result = runner.invoke(app, ["measure", "gold-v2", "--data-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "- requests: network 0, cache 3" in result.output
+    assert "- total v2 pairs: 5;" in result.output
+    assert (tmp_path / "gold-pairs-v2.jsonl").read_text(encoding="utf-8").count("\n") == 5
+    assert not (tmp_path / "gold-pairs.jsonl").exists()
+
+
 @pytest.mark.parametrize("args", [["sync"], ["eval", "candidates"], ["candidate-find"]])
 def test_sync_and_eval_candidates_document_the_index_dir(args):
     result = runner.invoke(app, [*args, "--help"])
@@ -117,6 +173,34 @@ def test_eval_candidates_runs_offline_from_an_index_and_writes_json(tmp_path, em
     assert document["queries"]["CBRD-9"]["ranked"] == found
     assert document["method"] == method
     assert document["split"]["seed"] == 27978
+
+
+def test_eval_candidates_errors_prints_missed_pairs_table(tmp_path, embedder):
+    issues = [
+        issue("CBRD-1", at(0), "apples only", ""),
+        *[issue(f"CBRD-{n}", at(n), "heap vacuum crash", "") for n in range(2, 14)],
+        issue("CBRD-20", at(100), "heap vacuum crash query", "heap vacuum crash"),
+    ]
+    index = build_index(tmp_path / "index", issues, embedder)
+    write_jsonl(DataDir(tmp_path / "data").gold, [pair("CBRD-20", "CBRD-1", "2024-03-05T14:24:51.000+0900")])
+    result = runner.invoke(
+        app,
+        [
+            "eval",
+            "candidates",
+            "--index-dir",
+            str(index.root),
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--method",
+            "hybrid",
+            "--errors",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "## Missed pairs (rank > 10)" in result.output
+    assert "| dev | CBRD-20 | CBRD-1 | 13 | duplicate_link |" in result.output
+    assert "### Error summary" in result.output
 
 
 def test_eval_candidates_refuses_an_index_without_vectors(tmp_path, embedder):

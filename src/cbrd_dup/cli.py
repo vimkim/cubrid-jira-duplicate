@@ -112,6 +112,13 @@ def gold_command(data_dir: DataDirOption = Path("data"), refresh: RefreshOption 
         gold_measure.run(client, data)
 
 
+@measure.command("gold-v2")
+def gold_v2_command(data_dir: DataDirOption = Path("data"), refresh: RefreshOption = False) -> None:
+    """Build data/gold-pairs-v2.jsonl adding Duplicate-linked pairs from non-Duplicate issues."""
+    with jira_session(data_dir, refresh) as (client, data):
+        gold_measure.run_v2(client, data)
+
+
 @measure.command("probe")
 def probe_command(data_dir: DataDirOption = Path("data"), refresh: RefreshOption = False) -> None:
     """Probe how JIRA evaluates and orders `text ~` searches."""
@@ -353,11 +360,17 @@ def sweep_command(
 def eval_candidates_command(
     index_dir: IndexDirOption = None,
     data_dir: DataDirOption = Path("data"),
+    gold: Annotated[
+        Path | None, typer.Option("--gold", help="Gold pairs JSONL file (default: <data-dir>/gold-pairs.jsonl).")
+    ] = None,
     method: Annotated[str, typer.Option("--method", help=f"One of: {', '.join(search.METHODS)}.")] = "hybrid",
     mask: Annotated[
         str, typer.Option("--mask", help="Hide CBRD-<n> keys only (keys) or also identifiers like cbrd_27516.")
     ] = "identifiers",
     threads: ThreadsOption = None,
+    errors: Annotated[
+        bool, typer.Option("--errors", help="Print an error-analysis table of missed pairs (rank > 10).")
+    ] = False,
     out: Annotated[Path | None, typer.Option("--out", help="Also write the run and its metric tables as JSON.")] = None,
 ) -> None:
     """Recall@10 and @20 of a candidate search on the gold pairs, from the local index (offline)."""
@@ -369,7 +382,12 @@ def eval_candidates_command(
         raise typer.BadParameter(f"unknown mask {mask!r}; choose from {', '.join(evaluate.MASKS)}", param_hint="--mask")
     with Index(index_dir or default_index_dir()) as index:
         data = DataDir(data_dir)
-        require_gold(data)
+        gold_path = gold or data.gold
+        if gold is None:
+            require_gold(data)
+        elif not gold_path.exists():
+            typer.echo(f"error: {gold_path} not found.", err=True)
+            raise typer.Exit(1)
         if not index.exists():
             typer.echo(f"error: no index in {index.root}; run `cubrid-jira-dup sync` first.", err=True)
             raise typer.Exit(1)
@@ -381,7 +399,7 @@ def eval_candidates_command(
             raise typer.Exit(1)
         issues = index.issues()
         by_key = {i.key: i for i in issues}
-        pairs = read_jsonl(data.gold, GoldPair)
+        pairs = read_jsonl(gold_path, GoldPair)
         baseline = read_jsonl(data.baseline, BaselineResult) if data.baseline.exists() else []
         snapshot = index.snapshot()
 
@@ -390,6 +408,8 @@ def eval_candidates_command(
         queries = evaluate.eval_queries(pairs, by_key, evaluate.MASKS[mask])
         run = evaluate.evaluate(searcher, queries, by_key, name=method)
         typer.echo(evaluate.report(run, pairs, sides, baseline, snapshot, mask))
+        if errors:
+            typer.echo(evaluate.error_report(run, pairs, sides), nl=False)
         if out is not None:
             document = evaluate.document(run, pairs, sides, baseline, snapshot, searcher.config | {"mask": mask})
             write_text_atomic(out, json.dumps(document, ensure_ascii=False, indent=1) + "\n")

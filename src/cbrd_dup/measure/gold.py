@@ -21,6 +21,9 @@ from cbrd_dup.text import has_hangul
 DUP_JQL = "project = CBRD AND resolution = Duplicate ORDER BY key ASC"
 DUP_FIELDS = "summary,created,issuetype,issuelinks,comment"
 CAND_FIELDS = "summary,created,issuetype,status,resolution"
+GOLD_V2_NAME = "gold-pairs-v2.jsonl"
+ALL_LINKS_JQL = "project = CBRD ORDER BY key ASC"
+LINK_SCAN_FIELDS = "summary,created,issuetype,status,resolution,issuelinks"
 KEY = re.compile(r"CBRD-\d+")
 DUP_CUE = re.compile(r"중복|dup", re.IGNORECASE)
 LINK_PROVENANCE: dict[str, Provenance] = {"Duplicate": "duplicate_link", "Relates": "relates_link"}
@@ -73,39 +76,138 @@ def fetch_candidates(client: JiraClient, keys: set[str]) -> dict[str, dict]:
     return found
 
 
+def _make_pair(
+    issue: dict,
+    cand_key: str,
+    cand: dict | None,
+    provenances: list[Provenance],
+    links: list[Link],
+    comment_dup_cue: bool | None,
+) -> GoldPair:
+    dup_fields = issue["fields"]
+    dup_created = parse_created(dup_fields["created"])
+    cf = cand["fields"] if cand else None
+    return GoldPair(
+        duplicate=issue["key"],
+        candidate=cand_key,
+        duplicate_created=dup_fields["created"],
+        candidate_created=cf["created"] if cf else None,
+        provenance=provenances[0],
+        provenances=provenances,
+        links=links,
+        candidate_before_duplicate=parse_created(cf["created"]) < dup_created if cf else None,
+        duplicate_summary_hangul=has_hangul(dup_fields["summary"]),
+        candidate_summary_hangul=has_hangul(cf["summary"]) if cf else None,
+        comment_dup_cue=comment_dup_cue,
+        candidate_visible=cand is not None,
+        duplicate_issuetype=dup_fields["issuetype"]["name"],
+        candidate_issuetype=cf["issuetype"]["name"] if cf else None,
+        candidate_resolution=(cf.get("resolution") or {}).get("name") if cf else None,
+        duplicate_summary=dup_fields["summary"],
+        candidate_summary=cf["summary"] if cf else None,
+    )
+
+
 def build_pairs(
     dups: list[dict], pointers: dict[str, dict[str, Pointer]], candidates: dict[str, dict]
 ) -> list[GoldPair]:
     rows = []
     for issue in dups:
-        dup_fields = issue["fields"]
-        dup_created = parse_created(dup_fields["created"])
         for key, pointer in sorted(pointers[issue["key"]].items(), key=lambda kv: key_number(kv[0])):
             provenances = sorted(pointer.provenances, key=PROVENANCES.index)
-            cand = candidates.get(key)
-            cf = cand["fields"] if cand else None
             rows.append(
-                GoldPair(
-                    duplicate=issue["key"],
-                    candidate=key,
-                    duplicate_created=dup_fields["created"],
-                    candidate_created=cf["created"] if cf else None,
-                    provenance=provenances[0],
-                    provenances=provenances,
-                    links=pointer.links,
-                    candidate_before_duplicate=parse_created(cf["created"]) < dup_created if cf else None,
-                    duplicate_summary_hangul=has_hangul(dup_fields["summary"]),
-                    candidate_summary_hangul=has_hangul(cf["summary"]) if cf else None,
-                    comment_dup_cue=pointer.cue_comments > 0 if pointer.comments else None,
-                    candidate_visible=cand is not None,
-                    duplicate_issuetype=dup_fields["issuetype"]["name"],
-                    candidate_issuetype=cf["issuetype"]["name"] if cf else None,
-                    candidate_resolution=(cf.get("resolution") or {}).get("name") if cf else None,
-                    duplicate_summary=dup_fields["summary"],
-                    candidate_summary=cf["summary"] if cf else None,
+                _make_pair(
+                    issue,
+                    key,
+                    candidates.get(key),
+                    provenances,
+                    pointer.links,
+                    pointer.cue_comments > 0 if pointer.comments else None,
                 )
             )
     return rows
+
+
+def _duplicate_links_for(issue: dict, target_key: str) -> list[Link]:
+    links: list[Link] = []
+    for link in issue["fields"].get("issuelinks") or []:
+        if link["type"]["name"] != "Duplicate":
+            continue
+        other = link.get("outwardIssue") or link.get("inwardIssue")
+        if not other or other["key"] != target_key:
+            continue
+        direction = "outward" if "outwardIssue" in link else "inward"
+        links.append(Link(type="Duplicate", direction=direction, label=link["type"][direction]))
+    return links
+
+
+def _orient_non_dup_pair(
+    issue: dict, link: dict, other_issue: dict | None, other_key: str
+) -> tuple[dict, dict | None, str]:
+    if other_issue is None:
+        return issue, None, other_key
+    t_self = parse_created(issue["fields"]["created"])
+    t_other = parse_created(other_issue["fields"]["created"])
+    if t_self > t_other:
+        return issue, other_issue, other_key
+    if t_other > t_self:
+        return other_issue, issue, issue["key"]
+    if "outwardIssue" in link or key_number(issue["key"]) > key_number(other_key):
+        return issue, other_issue, other_key
+    return other_issue, issue, issue["key"]
+
+
+def collect_v2_pairs(
+    dups: list[dict], all_issues: list[dict], extra_candidates: dict[str, dict] | None = None
+) -> tuple[list[GoldPair], list[GoldPair], int]:
+    """Combine v1 pairs with Duplicate-linked pairs whose issues are not resolved as Duplicate.
+
+    Returns (all_v2_pairs, extra_non_dup_pairs, count_of_non_dup_issues_with_duplicate_link).
+    """
+    pointers = {issue["key"]: collect_pointers(issue)[0] for issue in dups}
+    all_by_key = {issue["key"]: issue for issue in all_issues}
+    candidates = all_by_key | (extra_candidates or {})
+    v1_rows = build_pairs(dups, pointers, candidates)
+
+    dup_res_keys = {issue["key"] for issue in dups}
+    covered_dup_links: set[frozenset[str]] = {
+        frozenset((r.duplicate, r.candidate)) for r in v1_rows if "duplicate_link" in r.provenances
+    }
+
+    extra_rows: list[GoldPair] = []
+    non_dup_linked_issues = 0
+    for issue in all_issues:
+        if issue["key"] in dup_res_keys:
+            continue
+        has_cbrd_dup_link = False
+        for link in issue["fields"].get("issuelinks") or []:
+            if link["type"]["name"] != "Duplicate":
+                continue
+            other = link.get("outwardIssue") or link.get("inwardIssue")
+            if not other or not KEY.fullmatch(other["key"]) or other["key"] == issue["key"]:
+                continue
+            has_cbrd_dup_link = True
+            pair_id = frozenset((issue["key"], other["key"]))
+            if pair_id in covered_dup_links:
+                continue
+            covered_dup_links.add(pair_id)
+            other_issue = candidates.get(other["key"])
+            dup_issue, cand_issue, cand_key = _orient_non_dup_pair(issue, link, other_issue, other["key"])
+            extra_rows.append(
+                _make_pair(
+                    dup_issue,
+                    cand_key,
+                    cand_issue,
+                    ["duplicate_link"],
+                    _duplicate_links_for(dup_issue, cand_key),
+                    None,
+                )
+            )
+        if has_cbrd_dup_link:
+            non_dup_linked_issues += 1
+
+    combined = sorted(v1_rows + extra_rows, key=lambda r: (key_number(r.duplicate), key_number(r.candidate)))
+    return combined, extra_rows, non_dup_linked_issues
 
 
 def run(client: JiraClient, data: DataDir) -> None:
@@ -150,4 +252,40 @@ def run(client: JiraClient, data: DataDir) -> None:
         "- Duplicate link directions:",
         dict(Counter(link.label for r in rows for link in r.links if link.type == "Duplicate")),
     )
+    print(f"- requests: network {client.network}, cache {client.cache}")
+
+
+def run_v2(client: JiraClient, data: DataDir) -> None:
+    dups = client.search_all(DUP_JQL, DUP_FIELDS)
+    all_issues = client.search_all(ALL_LINKS_JQL, LINK_SCAN_FIELDS)
+    all_by_key = {issue["key"]: issue for issue in all_issues}
+    dup_res_keys = {issue["key"] for issue in dups}
+    candidate_keys = {key for issue in dups for key in collect_pointers(issue)[0]}
+    candidate_keys |= {
+        other["key"]
+        for issue in all_issues
+        if issue["key"] not in dup_res_keys
+        for link in issue["fields"].get("issuelinks") or []
+        if link["type"]["name"] == "Duplicate"
+        if (other := link.get("outwardIssue") or link.get("inwardIssue")) and KEY.fullmatch(other["key"])
+    }
+    missing_keys = candidate_keys - all_by_key.keys()
+    extra_candidates = fetch_candidates(client, missing_keys) if missing_keys else {}
+    rows, extra_rows, non_dup_linked = collect_v2_pairs(dups, all_issues, extra_candidates)
+    out_path = data.root / GOLD_V2_NAME
+    write_jsonl(out_path, rows)
+
+    extra_earlier = sum(1 for r in extra_rows if r.candidate_before_duplicate)
+    extra_vis = sum(1 for r in extra_rows if r.candidate_visible)
+    resolutions = Counter(r.candidate_resolution or "Unresolved" for r in extra_rows if r.candidate_visible)
+    print(f"# Gold pairs v2 written to {show(out_path)}")
+    print(f"- scanned CBRD issues (JQL `{ALL_LINKS_JQL}`): {len(all_issues)}; resolution=Duplicate: {len(dups)}")
+    print(f"- v1-equivalent pairs from resolution=Duplicate issues: {len(rows) - len(extra_rows)}")
+    print(
+        f"- non-Duplicate issues with CBRD Duplicate link: {non_dup_linked};"
+        f" additional pairs: {len(extra_rows)} (visible {extra_vis}, candidate earlier {extra_earlier},"
+        f" later/same-time {extra_vis - extra_earlier})"
+    )
+    print("- additional pairs by candidate resolution:", dict(resolutions))
+    print(f"- total v2 pairs: {len(rows)}; by primary provenance:", dict(Counter(r.provenance for r in rows)))
     print(f"- requests: network {client.network}, cache {client.cache}")

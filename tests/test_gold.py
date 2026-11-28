@@ -105,3 +105,173 @@ def test_gold_pair_rejects_unknown_fields(gold_pairs):
     GoldPair.model_validate(row)
     with pytest.raises(ValueError, match="extra_forbidden"):
         GoldPair.model_validate({**row, "surprise": 1})
+
+
+def _raw_v2_issue(key, created, summary, resolution=None, status="Open", links=(), comments=()):
+    return {
+        "key": key,
+        "fields": {
+            "summary": summary,
+            "created": created,
+            "issuetype": {"name": "Bug"},
+            "status": {"name": status},
+            "resolution": {"name": resolution} if resolution else None,
+            "issuelinks": list(links),
+            "comment": {"total": len(comments), "comments": [{"body": c} for c in comments]},
+        },
+    }
+
+
+def _dup_link(other_key, outward=True):
+    side = "outwardIssue" if outward else "inwardIssue"
+    return {
+        "type": {"name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates"},
+        side: {"key": other_key},
+    }
+
+
+def _rel_link(other_key):
+    return {
+        "type": {"name": "Relates", "inward": "relates to", "outward": "relates to"},
+        "outwardIssue": {"key": other_key},
+    }
+
+
+def test_collect_v2_pairs_adds_non_duplicate_links_without_reciprocals():
+    dups = [
+        _raw_v2_issue(
+            "CBRD-100",
+            "2024-03-05T10:00:00.000+0900",
+            "dup issue",
+            resolution="Duplicate",
+            status="Closed",
+            links=[_dup_link("CBRD-90", outward=True)],
+        )
+    ]
+    all_issues = [
+        # Reciprocal side of CBRD-100's link (non-Duplicate resolved): must NOT create a reversed pair.
+        _raw_v2_issue(
+            "CBRD-90",
+            "2024-03-01T10:00:00.000+0900",
+            "orig issue",
+            resolution="Fixed",
+            status="Closed",
+            links=[_dup_link("CBRD-100", outward=False), _rel_link("CBRD-50")],
+        ),
+        # Open/Analysis pair with bidirectional Duplicate links: later-created becomes duplicate.
+        _raw_v2_issue(
+            "CBRD-200",
+            "2025-01-01T10:00:00.000+0900",
+            "earlier analysis issue",
+            status="Analysis",
+            links=[_dup_link("CBRD-210", outward=False)],
+        ),
+        _raw_v2_issue(
+            "CBRD-210",
+            "2025-01-05T10:00:00.000+0900",
+            "나중 오픈 이슈",
+            status="Open",
+            links=[
+                _dup_link("CBRD-200", outward=True),
+                _dup_link("CUBRIDQA-10", outward=True),
+            ],
+        ),
+        # Link to invisible CBRD-9999 from a non-Duplicate issue.
+        _raw_v2_issue(
+            "CBRD-300",
+            "2025-02-01T10:00:00.000+0900",
+            "links hidden issue",
+            status="Open",
+            links=[_dup_link("CBRD-9999", outward=True)],
+        ),
+        dups[0],
+    ]
+    rows, extra, non_dup_linked = gold.collect_v2_pairs(dups, all_issues)
+    assert non_dup_linked == 4
+    assert [(r.duplicate, r.candidate) for r in rows] == [
+        ("CBRD-100", "CBRD-90"),
+        ("CBRD-210", "CBRD-200"),
+        ("CBRD-300", "CBRD-9999"),
+    ]
+    assert [(r.duplicate, r.candidate) for r in extra] == [
+        ("CBRD-210", "CBRD-200"),
+        ("CBRD-300", "CBRD-9999"),
+    ]
+    open_pair, hidden_pair = extra
+    assert open_pair.provenance == "duplicate_link"
+    assert open_pair.candidate_before_duplicate is True
+    assert open_pair.duplicate_summary_hangul is True
+    assert open_pair.candidate_summary_hangul is False
+    assert open_pair.candidate_resolution is None
+    assert open_pair.links[0].label == "duplicates"
+    assert hidden_pair.candidate_visible is False
+    assert hidden_pair.candidate_before_duplicate is None
+
+
+class FakeV2Client:
+    network = 0
+    cache = 0
+
+    def __init__(self, dups, all_issues, missing=()):
+        self.dups = dups
+        self.all_issues = all_issues
+        self.missing = list(missing)
+
+    def search_all(self, jql, fields, page=1000, **params):
+        if jql == gold.DUP_JQL:
+            return self.dups
+        if jql == gold.ALL_LINKS_JQL:
+            return self.all_issues
+        assert params == {"validateQuery": "false"}
+        return self.missing
+
+
+def test_run_v2_writes_gold_v2_without_touching_gold_v1(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = DataDir(Path("data"))
+    data.gold.parent.mkdir(parents=True, exist_ok=True)
+    data.gold.write_text("keep-v1\n", encoding="utf-8")
+
+    dups = [
+        _raw_v2_issue(
+            "CBRD-100",
+            "2024-03-05T10:00:00.000+0900",
+            "dup issue",
+            resolution="Duplicate",
+            status="Closed",
+            links=[_dup_link("CBRD-90", outward=True)],
+        )
+    ]
+    all_issues = [
+        _raw_v2_issue(
+            "CBRD-90",
+            "2024-03-01T10:00:00.000+0900",
+            "orig issue",
+            resolution="Fixed",
+            status="Closed",
+            links=[_dup_link("CBRD-100", outward=False)],
+        ),
+        _raw_v2_issue(
+            "CBRD-200",
+            "2025-01-01T10:00:00.000+0900",
+            "open a",
+            status="Open",
+            links=[_dup_link("CBRD-210", outward=False)],
+        ),
+        _raw_v2_issue(
+            "CBRD-210",
+            "2025-01-05T10:00:00.000+0900",
+            "open b",
+            status="Open",
+            links=[_dup_link("CBRD-200", outward=True)],
+        ),
+        dups[0],
+    ]
+    gold.run_v2(FakeV2Client(dups, all_issues), data)
+    out = capsys.readouterr().out
+    assert out.startswith("# Gold pairs v2 written to data/gold-pairs-v2.jsonl\n")
+    assert "- non-Duplicate issues with CBRD Duplicate link: 3; additional pairs: 1" in out
+    assert "- total v2 pairs: 2;" in out
+    assert data.gold.read_text(encoding="utf-8") == "keep-v1\n"
+    written = read_jsonl(data.root / gold.GOLD_V2_NAME, GoldPair)
+    assert [(p.duplicate, p.candidate) for p in written] == [("CBRD-100", "CBRD-90"), ("CBRD-210", "CBRD-200")]
