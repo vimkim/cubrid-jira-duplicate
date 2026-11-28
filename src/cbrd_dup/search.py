@@ -81,7 +81,7 @@ class Searcher:
     def search(self, query: Query, k: int) -> list[str]:
         return self.rank(query, k).keys
 
-    def rank(self, query: Query, k: int) -> Ranking:
+    def rank(self, query: Query, k: int, *, use_recency: bool = True) -> Ranking:
         a, m = self.arrays, self.method
         cutoff = np.inf if query.before is None else query.before.timestamp()
         excluded = self.position.get(query.exclude, -1) if query.exclude else -1
@@ -113,7 +113,7 @@ class Searcher:
             fused[order] += m.weights[channel] / (m.rrf_k + np.arange(1, len(order) + 1))
             channel_ranks[channel] = {a.keys[i]: rank for rank, i in enumerate(order.tolist(), 1)}
         fused[fused == 0] = NEG
-        if m.recency:
+        if use_recency and m.recency:
             anchor = (query.before or self.clock()).timestamp()
             age_days = np.abs(anchor - a.created) / DAY
             fused += m.recency / (1 + age_days / m.recency_days) / (m.rrf_k + 1)

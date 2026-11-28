@@ -15,7 +15,7 @@ from typing import Literal, Self
 import numpy as np
 from pydantic import BaseModel
 
-from cbrd_dup.corpus import Issue, rows
+from cbrd_dup.corpus import FIELDS_VERSION, Issue, rows
 from cbrd_dup.embed import DIM, Embedder, as_passage
 from cbrd_dup.jira import key_number
 from cbrd_dup.text import tokenize
@@ -248,6 +248,8 @@ class Index:
             postings.write()
             if not errors:
                 self._set_meta("synced_at", synced_at.isoformat())
+                if replace_all:
+                    self._set_meta("fields_version", FIELDS_VERSION)
             self._set_meta("complete", "1" if not errors else "0")
             self._set_meta("errors", json.dumps(errors, ensure_ascii=False))
         return changed
@@ -354,6 +356,9 @@ class Index:
 
     def model(self) -> str | None:
         return self._meta("model") if self.path.exists() else None
+
+    def fields_version(self) -> str | None:
+        return self._meta("fields_version") if self.path.exists() else None
 
     def pending(self) -> int:
         return sum(

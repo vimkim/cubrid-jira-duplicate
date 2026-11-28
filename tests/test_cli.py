@@ -143,15 +143,35 @@ def test_eval_candidates_rejects_an_unknown_method(tmp_path):
 
 
 ISSUES = [
-    issue("CBRD-1", at(0), "heap_update crash in vacuum", "ER_HEAP_UNKNOWN_OBJECT in heap_file.c", [
-        comment("1", "heap_update again", at(5))
-    ]),
+    issue(
+        "CBRD-1",
+        at(0),
+        "heap_update crash in vacuum",
+        "ER_HEAP_UNKNOWN_OBJECT in heap_file.c",
+        [comment("1", "heap_update again", at(5))],
+        fix_versions=["11.5"],
+        parent_key="CBRD-100",
+        components=["Engine", "Storage"],
+    ),
     issue("CBRD-2", at(10), "loaddb is slow", "loaddb takes an hour"),
     issue("CBRD-3", at(20), "vacuum heap crash", "core dump in heap_update with -1114"),
     issue("CBRD-4", at(30), "csql help typo", "typo in csql --help"),
 ]
-CANDIDATE_FIELDS = {"rank", "key", "url", "summary", "issuetype", "status", "resolution", "created", "signals"}
-SIGNALS = {"lexical_rank", "semantic_rank", "title_rank", "stack_rank", "created_days_before"}
+CANDIDATE_FIELDS = {
+    "rank",
+    "key",
+    "url",
+    "summary",
+    "issuetype",
+    "status",
+    "resolution",
+    "fix_versions",
+    "parent_key",
+    "components",
+    "created",
+    "signals",
+}
+SIGNALS = {"lexical_rank", "semantic_rank", "title_rank", "title_semantic_rank", "stack_rank", "created_days_before"}
 SIGNALS |= {"shared_identifiers", "shared_error_codes"}
 
 
@@ -176,7 +196,7 @@ def test_a_draft_file_gives_one_json_document_on_stdout(index, tmp_path):
     assert (query["time"], query["time_reference"]) == (document["started_at"], "now")
     assert (document["k"], document["complete"], document["errors"]) == (3, True, [])
     assert document["index"]["issues"] == 4
-    assert set(document["timings_ms"]) == {"sync", "load", "embed", "search", "total"}
+    assert set(document["timings_ms"]) == {"sync", "load", "model_load", "embed", "search", "total"}
     assert document["method"]["name"] == "hybrid"
     assert document["method"]["config"]["weights"] == {"L": 2, "D": 1, "T": 1, "TD": 1, "S": 4}
     candidates = document["candidates"]
@@ -185,6 +205,10 @@ def test_a_draft_file_gives_one_json_document_on_stdout(index, tmp_path):
     assert all(set(c) == CANDIDATE_FIELDS and set(c["signals"]) == SIGNALS for c in candidates)
     first = next(c for c in candidates if c["key"] == "CBRD-1")
     assert first["url"] == "https://jira.cubrid.org/browse/CBRD-1"
+    assert first["fix_versions"] == ["11.5"]
+    assert first["parent_key"] == "CBRD-100"
+    assert first["components"] == ["Engine", "Storage"]
+    assert isinstance(first["signals"]["title_semantic_rank"], int)
     assert first["signals"]["shared_identifiers"] == ["heap_update", "ER_HEAP_UNKNOWN_OBJECT"]
     assert first["signals"]["shared_error_codes"] == ["ER_HEAP_UNKNOWN_OBJECT"]
     assert first["signals"]["stack_rank"] is None
@@ -254,7 +278,9 @@ def test_text_output_lists_the_keys_in_rank_order(index):
     listed = [line.split()[1] for line in result.stdout.splitlines() if line[:1].isdigit()]
     assert listed == [c["key"] for c in as_json["candidates"]]
     assert "https://jira.cubrid.org/browse/CBRD-1" in result.stdout
+    assert "   fix: 11.5; parent: CBRD-100; components: Engine, Storage" in result.stdout
     assert "signals: lexical" in result.stdout
+    assert "title_semantic" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -267,6 +293,11 @@ def test_text_output_lists_the_keys_in_rank_order(index):
         (["no-such-draft.md"], "neither an issue key"),
         (["CUBRIDQA-1693"], "CUBRIDQA-1693 belongs to project CUBRIDQA"),
         (["cubridqa-1693"], "project = CUBRIDQA AND text ~"),
+        (["https://jira.cubrid.org/browse/CUBRIDQA-1693"], "CUBRIDQA-1693 belongs to project CUBRIDQA"),
+        (
+            ["http://jira.cubrid.org/browse/cubridqa-1693?focusedCommentId=1#comment-1"],
+            "project = CUBRIDQA AND text ~",
+        ),
         (["CBRD-1", "-k", "0"], "-k"),
         (["CBRD-1", "-k", "51"], "-k"),
     ],
@@ -584,3 +615,132 @@ def test_sqlite_operational_error_exits_2_in_sync_and_candidate_find(tmp_path, e
     find_res = runner.invoke(app, ["candidate-find", "--title", "heap", "--index-dir", str(idx_dir)], input="")
     assert find_res.exit_code == 2
     assert "database is locked" in find_res.stderr
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://jira.cubrid.org/browse/CBRD-3",
+        "http://jira.cubrid.org/browse/cbrd-3?focusedCommentId=123#comment-123",
+    ],
+)
+def test_a_jira_browse_url_searches_by_issue_key(index, url):
+    result = find(index, url, "--no-sync", "--json")
+    assert result.exit_code == 0, result.stderr
+    document = json.loads(result.stdout)
+    assert (document["query"]["source"], document["query"]["key"]) == ("key", "CBRD-3")
+    assert "CBRD-3" not in [c["key"] for c in document["candidates"]]
+    assert document["candidates"][0]["key"] == "CBRD-1"
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_read_draft_skips_headings_inside_fenced_code_blocks(index, tmp_path, fence):
+    draft = tmp_path / "draft.md"
+    draft.write_text(
+        f"{fence}bash\n# shell comment not a title\necho hi\n{fence}\n\n# Real Draft Title\n\nloaddb takes an hour\n",
+        encoding="utf-8",
+    )
+    result = find(index, str(draft), "--no-sync", "--json")
+    assert result.exit_code == 0, result.stderr
+    document = json.loads(result.stdout)
+    assert document["query"]["title"] == "Real Draft Title"
+
+
+def test_a_draft_with_heading_only_inside_a_code_fence_is_refused(index, tmp_path):
+    draft = tmp_path / "draft.md"
+    draft.write_text("```python\n# just a comment\n```\nno real heading\n", encoding="utf-8")
+    result = find(index, str(draft), "--no-sync")
+    assert result.exit_code == 2
+    assert "no `# ` title line" in result.stderr
+
+
+def test_missing_key_fails_fast_without_loading_embedder_or_embedding_pending(tmp_path, monkeypatch):
+    index = Index(tmp_path / "index")
+    index.apply(ISSUES, at(200), [], replace_all=True)
+    pending_before = index.pending()
+    assert pending_before > 0
+
+    called = []
+    monkeypatch.setattr(cli, "make_embedder", lambda *a: called.append(a))
+    result = find(index, "CBRD-404", "--no-sync", "--json")
+    assert result.exit_code == 2
+    assert "CBRD-404 is not in the index" in result.stderr
+    assert called == []
+    assert index.pending() == pending_before
+
+
+def test_no_recency_disables_recency_boost_and_keeps_method_intact(tmp_path, embedder):
+    from datetime import UTC, datetime, timedelta
+
+    from cbrd_dup.search import METHODS
+
+    now = datetime.now(UTC)
+    issues = [
+        issue("CBRD-1", now - timedelta(days=365), "exact heap vacuum crash", "heap_update crash"),
+        issue("CBRD-2", now - timedelta(hours=1), "exact heap", "unrelated"),
+    ]
+    idx = build_index(tmp_path / "index", issues, embedder)
+    with_recency = json.loads(
+        find(idx, "--title", "exact heap vacuum crash", "--no-sync", "--json", input="heap_update crash").stdout
+    )
+    without_recency = json.loads(
+        find(
+            idx,
+            "--title",
+            "exact heap vacuum crash",
+            "--no-sync",
+            "--no-recency",
+            "--json",
+            input="heap_update crash",
+        ).stdout
+    )
+    assert [c["key"] for c in with_recency["candidates"]] == ["CBRD-2", "CBRD-1"]
+    assert [c["key"] for c in without_recency["candidates"]] == ["CBRD-1", "CBRD-2"]
+    assert without_recency["method"]["config"]["recency"] == 0.0
+    assert METHODS["hybrid"].recency == 2.0
+
+
+def test_text_report_omits_metadata_line_when_all_fields_empty(tmp_path, embedder):
+    idx = build_index(tmp_path / "index", [issue("CBRD-2", at(10), "loaddb is slow", "loaddb takes an hour")], embedder)
+    result = find(idx, "--title", "loaddb is slow", "--no-sync", input="")
+    assert result.exit_code == 0, result.stderr
+    assert "fix:" not in result.stdout
+    assert "parent:" not in result.stdout
+    assert "components:" not in result.stdout
+
+
+def test_fastembedder_ensure_loaded_separates_model_load_from_embed(tmp_path, monkeypatch):
+    import numpy as np
+
+    loads = 0
+
+    class DummyModel:
+        def embed(self, texts, batch_size):
+            return [np.ones(384, dtype=np.float32) for _ in texts]
+
+    embedder_obj = FastEmbedder(tmp_path / "models", threads=1)
+
+    def fake_load():
+        nonlocal loads
+        loads += 1
+        return DummyModel()
+
+    monkeypatch.setattr(embedder_obj, "_load", fake_load)
+    embedder_obj.ensure_loaded()
+    assert loads == 1
+    out = embedder_obj.embed(["query: heap"])
+    assert out.shape == (1, 384)
+    assert loads == 1
+
+    idx = Index(tmp_path / "index")
+    idx.apply(ISSUES, at(200), [], replace_all=True)
+    idx.embed_pending(FakeEmbedder())
+    monkeypatch.setattr(cli, "make_embedder", lambda index, threads: embedder_obj)
+    loads = 0
+    embedder_obj._model = None
+    result = find(idx, "CBRD-3", "--no-sync", "--json")
+    assert result.exit_code == 0, result.stderr
+    timings = json.loads(result.stdout)["timings_ms"]
+    assert loads == 1
+    assert set(timings) == {"sync", "load", "model_load", "embed", "search", "total"}
+    assert timings["model_load"] >= 0.0

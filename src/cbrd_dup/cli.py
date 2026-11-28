@@ -197,7 +197,9 @@ def sync_command(
 def candidate_find_command(
     source: Annotated[
         str | None,
-        typer.Argument(help="A Markdown draft (first `# ` line is the title) or a CBRD issue key, CBRD-12345."),
+        typer.Argument(
+            help="A Markdown draft (first `# ` line is the title), a CBRD issue key, or a JIRA browse URL."
+        ),
     ] = None,
     title: Annotated[str | None, typer.Option("--title", help="The title; the body is read from stdin.")] = None,
     k: Annotated[int, typer.Option("-k", min=1, max=50, help="How many candidates to return.")] = 20,
@@ -206,6 +208,10 @@ def candidate_find_command(
     ] = find.DRAFT_MAX_CHARS,
     as_json: Annotated[bool, typer.Option("--json", help="Write one JSON document to stdout.")] = False,
     no_sync: Annotated[bool, typer.Option("--no-sync", help="Search the index as it is, without asking JIRA.")] = False,
+    no_recency: Annotated[
+        bool,
+        typer.Option("--no-recency", help="Disable the recency boost so older issues rank purely by relevance."),
+    ] = False,
     threads: FindThreadsOption = None,
     index_dir: IndexDirOption = None,
 ) -> None:
@@ -232,6 +238,7 @@ def candidate_find_command(
                 query_embedder=lambda: make_embedder(index, query_threads(threads)),
                 clock=lambda: datetime.now().astimezone(),
                 progress=progress,
+                no_recency=no_recency,
             )
         except find.InputError as err:
             typer.echo(f"error: {err}", err=True)

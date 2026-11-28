@@ -24,7 +24,17 @@ def comment(cid: str, body: str, created: datetime, updated: datetime | None = N
     return Comment(id=cid, created=created, updated=updated or created, body=body)
 
 
-def issue(key: str, created: datetime, summary: str = "", description: str = "", comments=()) -> Issue:
+def issue(
+    key: str,
+    created: datetime,
+    summary: str = "",
+    description: str = "",
+    comments=(),
+    *,
+    fix_versions=(),
+    parent_key: str | None = None,
+    components=(),
+) -> Issue:
     return Issue(
         key=key,
         summary=summary,
@@ -35,10 +45,23 @@ def issue(key: str, created: datetime, summary: str = "", description: str = "",
         created=created,
         updated=created,
         comments=list(comments),
+        fix_versions=list(fix_versions),
+        parent_key=parent_key,
+        components=list(components),
     )
 
 
-def raw_issue(key: str, created: datetime, comments=(), total: int | None = None, summary: str = "s") -> dict:
+def raw_issue(
+    key: str,
+    created: datetime,
+    comments=(),
+    total: int | None = None,
+    summary: str = "s",
+    *,
+    fix_versions=(),
+    parent_key: str | None = None,
+    components=(),
+) -> dict:
     listed = [{"id": c.id, "created": stamp(c.created), "updated": stamp(c.updated), "body": c.body} for c in comments]
     return {
         "key": key,
@@ -51,6 +74,9 @@ def raw_issue(key: str, created: datetime, comments=(), total: int | None = None
             "created": stamp(created),
             "updated": stamp(created),
             "comment": {"total": len(listed) if total is None else total, "comments": listed},
+            "fixVersions": [{"name": v} for v in fix_versions],
+            "parent": {"key": parent_key} if parent_key is not None else None,
+            "components": [{"name": c} for c in components],
         },
     }
 

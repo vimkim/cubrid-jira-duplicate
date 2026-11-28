@@ -34,16 +34,17 @@ Read `cubrid-jira-dup candidate-find --help` for current options, index location
 
 Choose exactly one input from the user's content.
 
-- A Markdown draft uses the first `# ` line as the title and the remaining text as the body.
+- A Markdown draft uses the first `# ` line outside fenced code blocks as the title and the remaining text as the body.
 
   ```bash
   cubrid-jira-dup candidate-find draft.md --json
   ```
 
-- An existing issue key loads its title and description from the index and excludes itself from the candidates. Extract the key from a browse URL.
+- An existing issue key or JIRA browse URL loads its title and description from the index and excludes itself from the candidates.
 
   ```bash
   cubrid-jira-dup candidate-find CBRD-28018 --json
+  cubrid-jira-dup candidate-find https://jira.cubrid.org/browse/CBRD-28018 --json
   ```
 
 - A title without a draft file requires the body on stdin.
@@ -54,7 +55,7 @@ Choose exactly one input from the user's content.
 
 Start with the default 20 candidates. Capture stdout, stderr, and the exit code separately. Store output files in a temporary directory.
 
-Search syncs JIRA changes first. Use `--no-sync` only when the user requests the existing index or JIRA is unavailable. Report that freshness limit. It skips JIRA sync but can still embed pending text or download a missing model. To prepare an index separately, run `cubrid-jira-dup sync`.
+Pass `--no-recency` when searching older or long-standing issues so candidates rank purely by relevance without the recency boost. Search syncs JIRA changes first. Use `--no-sync` only when the user requests the existing index or JIRA is unavailable. Report that freshness limit. It skips JIRA sync but can still embed pending text or download a missing model. To prepare an index separately, run `cubrid-jira-dup sync`.
 
 ## Check completeness
 
@@ -68,7 +69,7 @@ Read `schema`, `complete`, `errors`, `index.synced_at`, `index.last_sync_attempt
 
 ## Compare evidence
 
-Read every candidate's summary and `signals` to select plausible matches. Candidate records do not contain descriptions or comments. Ignore the source issue if it appears when searching a draft.
+Read every candidate's summary, metadata (`fix_versions`, `parent_key`, `components`), and `signals` (including `title_semantic_rank`) to select plausible matches. Candidate records do not contain descriptions or comments. Ignore the source issue if it appears when searching a draft.
 
 Read each plausible match's current full description and relevant comments before deciding. For key input, also read the source issue live. Use a JIRA reader that fetches current data or read the public REST API directly. No companion CLI or skill is required.
 

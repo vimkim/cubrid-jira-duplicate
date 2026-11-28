@@ -43,6 +43,12 @@ def query_threads(threads: int | None) -> int:
     return min(threads or QUERY_THREADS, QUERY_THREADS)
 
 
+def ensure_loaded(embedder: Embedder) -> None:
+    loader = getattr(embedder, "ensure_loaded", None)
+    if loader is not None:
+        loader()
+
+
 class FastEmbedder:
     model_id = MODEL_ID
 
@@ -68,17 +74,23 @@ class FastEmbedder:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         return TextEmbedding(name, cache_dir=str(self.cache_dir), threads=self.threads)
 
+    def ensure_loaded(self) -> None:
+        if self._model is None:
+            try:
+                self._model = self._load()
+            except Exception as err:
+                raise EmbedError(f"{MODEL_ID} failed: {err!r}") from err
+
     def embed(self, texts: Sequence[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, DIM), np.float32)
+        self.ensure_loaded()
         try:
             return self._embed(texts)
         except Exception as err:
             raise EmbedError(f"{MODEL_ID} failed: {err!r}") from err
 
     def _embed(self, texts: Sequence[str]) -> np.ndarray:
-        if self._model is None:
-            self._model = self._load()
         order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
         vectors = np.empty((len(texts), DIM), np.float32)
         for slot, vector in zip(order, self._model.embed([texts[i] for i in order], batch_size=BATCH), strict=True):

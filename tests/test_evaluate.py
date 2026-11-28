@@ -99,6 +99,21 @@ def test_recency_puts_the_newer_of_two_equal_issues_first(tmp_path):
     assert ranked.keys == ["CBRD-2", "CBRD-1"]
 
 
+def test_use_recency_false_skips_recency_boost_without_mutating_methods(tmp_path):
+    issues = [
+        issue("CBRD-1", at(-365 * 86400), "exact crash match", "heap vacuum crash"),
+        issue("CBRD-2", at(500), "exact crash", "unrelated"),
+    ]
+    found = searcher(tmp_path, "hybrid", issues)
+    with_recency = found.rank(Query("exact crash match", "heap vacuum crash", QUERY_TIME, None), 20)
+    without_recency = found.rank(
+        Query("exact crash match", "heap vacuum crash", QUERY_TIME, None), 20, use_recency=False
+    )
+    assert with_recency.keys == ["CBRD-2", "CBRD-1"]
+    assert without_recency.keys == ["CBRD-1", "CBRD-2"]
+    assert METHODS["hybrid"].recency == 2.0
+
+
 class Fixed:
     def __init__(self, keys):
         self.keys = keys

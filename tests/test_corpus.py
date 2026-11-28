@@ -23,10 +23,27 @@ def test_parse_issue_keeps_seconds_and_turns_nulls_into_empty_values():
     assert parsed.created == at(0)
     assert parsed.created.utcoffset().total_seconds() == 9 * 3600
     assert parsed.comments[0].updated == at(9)
+    assert (parsed.fix_versions, parsed.parent_key, parsed.components) == ([], None, [])
     raw["fields"]["resolution"] = {"name": "Duplicate"}
     raw["fields"]["description"] = "body"
-    assert parse_issue(raw).resolution == "Duplicate"
-    assert parse_issue(raw).description == "body"
+    raw["fields"]["fixVersions"] = [{"name": "11.4"}, {"id": "99"}, {"name": "11.5"}]
+    raw["fields"]["parent"] = {"key": "CBRD-100"}
+    raw["fields"]["components"] = [{"name": "Server"}, {}]
+    updated = parse_issue(raw)
+    assert updated.resolution == "Duplicate"
+    assert updated.description == "body"
+    assert updated.fix_versions == ["11.4", "11.5"]
+    assert updated.parent_key == "CBRD-100"
+    assert updated.components == ["Server"]
+
+    legacy_json = parsed.model_copy().model_dump_json()
+    legacy_dict = {
+        k: v
+        for k, v in __import__("json").loads(legacy_json).items()
+        if k not in {"fix_versions", "parent_key", "components"}
+    }
+    restored = corpus.Issue.model_validate(legacy_dict)
+    assert (restored.fix_versions, restored.parent_key, restored.components) == ([], None, [])
 
 
 def test_rows_split_an_issue_into_body_and_comments_without_metadata():
@@ -479,3 +496,64 @@ def test_batched_issues_lookup_over_500_keys_preserves_numeric_order(tmp_path):
         requested = [f"CBRD-{n}" for n in range(604, 0, -1)] + ["CBRD-2", "CBRD-9999"]
         got = idx.issues(requested)
         assert [i.key for i in got] == [f"CBRD-{n}" for n in range(1, 605)]
+
+
+@pytest.mark.parametrize("old_version", [None, "1"])
+def test_fields_version_upgrade_refreshes_metadata_and_preserves_vectors(tmp_path, old_version):
+    idx = Index(tmp_path)
+    jira = FakeJira()
+    jira.pages[FULL] = [
+        raw_issue("CBRD-1", at(0), summary="heap crash", comments=[comment("1", "keep me", at(2))]),
+        raw_issue("CBRD-2", at(1), summary="vacuum hang"),
+    ]
+    embedder = FakeEmbedder()
+    with jira.client(idx) as client:
+        corpus.sync(client, idx, FIRST)
+    assert idx.fields_version() == corpus.FIELDS_VERSION
+    assert idx.embed_pending(embedder) == 5
+    vectors_before = idx.arrays()
+
+    with idx.db:
+        if old_version is None:
+            idx.db.execute("delete from meta where name = 'fields_version'")
+        else:
+            idx.db.execute("insert or replace into meta values ('fields_version', ?)", (old_version,))
+
+    jira.requests.clear()
+    jira.pages[FULL] = [
+        raw_issue(
+            "CBRD-1",
+            at(0),
+            summary="heap crash",
+            comments=[comment("1", "keep me", at(2))],
+            fix_versions=["11.5"],
+            parent_key="CBRD-100",
+            components=["Engine"],
+        ),
+        raw_issue("CBRD-2", at(1), summary="vacuum hang"),
+    ]
+    with jira.client(idx) as client:
+        res = corpus.sync(client, idx, SECOND)
+    assert jira.jqls == [FULL]
+    assert "fixVersions,parent,components" in jira.requests[0].url.params["fields"]
+    assert res.changed == 1
+    assert res.state.complete
+    assert res.state.synced_at == SECOND
+    assert idx.fields_version() == corpus.FIELDS_VERSION
+    assert idx.pending() == 0
+    vectors_after = idx.arrays()
+    before_order = np.lexsort((vectors_before.row_ids, vectors_before.row_issue))
+    after_order = np.lexsort((vectors_after.row_ids, vectors_after.row_issue))
+    assert np.array_equal(vectors_after.row_vectors[after_order], vectors_before.row_vectors[before_order])
+    assert np.array_equal(vectors_after.title_vectors, vectors_before.title_vectors)
+    by_key = {i.key: i for i in idx.issues()}
+    assert by_key["CBRD-1"].fix_versions == ["11.5"]
+    assert by_key["CBRD-1"].parent_key == "CBRD-100"
+    assert by_key["CBRD-1"].components == ["Engine"]
+
+    third = datetime(2026, 11, 9, 12, 0, 0, tzinfo=UTC)
+    after_second = 'project = CBRD AND updated >= "2026-11-09 19:50" ORDER BY key ASC'
+    jira.pages[after_second] = []
+    with jira.client(idx) as client:
+        corpus.sync(client, idx, third)
+    assert jira.jqls == [FULL, after_second]

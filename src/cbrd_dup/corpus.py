@@ -3,14 +3,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from cbrd_dup.jira import KST, JiraClient, JiraError, parse_created
 
 if TYPE_CHECKING:
     from cbrd_dup.index import Index, SyncState
 
-FIELDS = "summary,description,comment,status,resolution,issuetype,created,updated"
+FIELDS = "summary,description,comment,status,resolution,issuetype,created,updated,fixVersions,parent,components"
+FIELDS_VERSION = "2"
 OVERLAP = timedelta(minutes=10)
 
 
@@ -35,6 +36,9 @@ class Issue(BaseModel):
     created: datetime
     updated: datetime
     comments: list[Comment]
+    fix_versions: list[str] = Field(default_factory=list)
+    parent_key: str | None = None
+    components: list[str] = Field(default_factory=list)
 
 
 class SyncResult(NamedTuple):
@@ -77,6 +81,9 @@ def parse_issue(raw: dict) -> Issue:
         created=parse_created(fields["created"]),
         updated=parse_created(fields["updated"]),
         comments=comments,
+        fix_versions=[v["name"] for v in (fields.get("fixVersions") or []) if v.get("name")],
+        parent_key=(fields.get("parent") or {}).get("key"),
+        components=[c["name"] for c in (fields.get("components") or []) if c.get("name")],
     )
 
 
@@ -96,7 +103,8 @@ def sync_jql(state: "SyncState | None") -> str:
 
 def sync(client: JiraClient, index: "Index", now: datetime, full: bool = False) -> SyncResult:
     previous = index.state()
-    state = None if full or previous is None or not previous.complete else previous
+    needs_full = full or previous is None or not previous.complete or index.fields_version() != FIELDS_VERSION
+    state = None if needs_full else previous
     index.record_attempt(now)
     raw_issues, total = client.search_all_counted(sync_jql(state), FIELDS)
 

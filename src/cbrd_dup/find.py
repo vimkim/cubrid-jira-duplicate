@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from cbrd_dup.corpus import Issue, SyncResult
-from cbrd_dup.embed import Embedder
+from cbrd_dup.embed import Embedder, ensure_loaded
 from cbrd_dup.evaluate import Query
 from cbrd_dup.index import Index
 from cbrd_dup.jira import JiraError
@@ -19,11 +19,19 @@ SCHEMA = "cubrid-jira-dup/candidates/1"
 METHOD = METHODS["hybrid"]
 ISSUE_KEY = re.compile(r"cbrd-(\d+)", re.IGNORECASE)
 OTHER_KEY = re.compile(r"([a-z][a-z0-9_]*)-\d+", re.IGNORECASE)
+BROWSE_URL = re.compile(r"https?://[^/\s]+(?:/[^?\s#]*)?/browse/([a-z][a-z0-9_]*-\d+)/?(?:[?#]\S*)?", re.IGNORECASE)
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 MAX_SHARED = 8
 DRAFT_MAX_CHARS = 200_000
 # Loading a second onnxruntime session costs about 2 s, so a few new texts reuse the query's model.
 FEW_PENDING = 32
-CHANNEL_SIGNALS = {"L": "lexical_rank", "D": "semantic_rank", "T": "title_rank", "S": "stack_rank"}
+CHANNEL_SIGNALS = {
+    "L": "lexical_rank",
+    "D": "semantic_rank",
+    "T": "title_rank",
+    "TD": "title_semantic_rank",
+    "S": "stack_rank",
+}
 
 
 class InputError(ValueError):
@@ -53,6 +61,23 @@ def other_project_error(key: str, project: str) -> InputError:
     )
 
 
+def _first_heading(lines: list[str]) -> int | None:
+    fence: tuple[str, int] | None = None
+    for n, line in enumerate(lines):
+        if match := FENCE.match(line):
+            marker, info = match.group(1), match.group(2)
+            if fence is None:
+                if not (marker[0] == "`" and "`" in info):
+                    fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1] and not info.strip():
+                fence = None
+            continue
+        if fence is None and line.startswith("# "):
+            return n
+    return None
+
+
 def read_draft(path: Path, max_chars: int) -> Source:
     if not path.is_file():
         if match := OTHER_KEY.fullmatch(str(path)):
@@ -63,7 +88,7 @@ def read_draft(path: Path, max_chars: int) -> Source:
     except UnicodeDecodeError as err:
         raise InputError(f"{path} is not valid UTF-8 text") from err
     lines = within(text, max_chars, str(path)).splitlines()
-    heading = next((n for n, line in enumerate(lines) if line.startswith("# ")), None)
+    heading = _first_heading(lines)
     if heading is None:
         raise InputError(f"{path} has no `# ` title line")
     return text_source("draft", lines[heading][2:], "\n".join(lines[:heading] + lines[heading + 1 :]))
@@ -84,7 +109,15 @@ def parse_source(source: str | None, title: str | None, stdin: Callable[[], str]
         except UnicodeDecodeError as err:
             raise InputError("the body on stdin is not valid UTF-8 text") from err
         return text_source("title", title, within(body, max_chars, "the body on stdin"))
-    if match := ISSUE_KEY.fullmatch(source.strip()):
+    raw = source.strip()
+    if match := BROWSE_URL.fullmatch(raw):
+        key = match.group(1)
+        if cbrd := ISSUE_KEY.fullmatch(key):
+            return Source("key", "", "", f"CBRD-{int(cbrd.group(1))}")
+        other = OTHER_KEY.fullmatch(key)
+        assert other is not None
+        raise other_project_error(key.upper(), other.group(1).upper())
+    if match := ISSUE_KEY.fullmatch(raw):
         return Source("key", "", "", f"CBRD-{int(match.group(1))}")
     return read_draft(Path(source), max_chars)
 
@@ -115,6 +148,9 @@ def candidate_record(rank: int, issue: Issue, ranking: Ranking, query_text: str,
         "issuetype": issue.issuetype,
         "status": issue.status,
         "resolution": issue.resolution,
+        "fix_versions": list(issue.fix_versions),
+        "parent_key": issue.parent_key,
+        "components": list(issue.components),
         "created": issue.created.isoformat(),
         "signals": signals,
     }
@@ -129,6 +165,8 @@ def find(
     query_embedder: Callable[[], Embedder],
     clock: Callable[[], datetime],
     progress: Callable[[str], None],
+    *,
+    no_recency: bool = False,
 ) -> dict:
     started_at = clock()
     started = time.perf_counter()
@@ -148,11 +186,6 @@ def find(
     state = index.state()
     if not state.complete and sync is None:
         errors += state.errors or ["the last sync was incomplete"]
-    query_model = query_embedder()
-    if pending := index.pending():
-        progress(f"embedding {pending} new texts")
-        index.embed_pending(embedder() if pending > FEW_PENDING else query_model, progress)
-    synced = time.perf_counter()
 
     query_time = started_at
     if source.kind == "key":
@@ -161,9 +194,29 @@ def find(
             raise InputError(f"{source.key} is not in the index")
         source = Source("key", found[0].summary, found[0].description, source.key)
         query_time = found[0].created
+
+    query_model = query_embedder()
+    pre_load_s = 0.0
+    if pending := index.pending():
+        progress(f"embedding {pending} new texts")
+        if pending > FEW_PENDING:
+            index.embed_pending(embedder(), progress)
+        else:
+            t0 = time.perf_counter()
+            ensure_loaded(query_model)
+            pre_load_s = time.perf_counter() - t0
+            index.embed_pending(query_model, progress)
+    synced = time.perf_counter()
+
     searcher = Searcher(index, METHOD, query_model, clock=lambda: query_time)
     loaded = time.perf_counter()
-    ranking = searcher.rank(Query(source.title, source.body, None, source.key), k)
+    post_load_s = 0.0
+    if METHOD.dense:
+        t0 = time.perf_counter()
+        ensure_loaded(query_model)
+        post_load_s = time.perf_counter() - t0
+    model_ready = time.perf_counter()
+    ranking = searcher.rank(Query(source.title, source.body, None, source.key), k, use_recency=not no_recency)
     by_key = {issue.key: issue for issue in index.issues(ranking.keys)}
     query_text = f"{source.title}\n\n{source.body}"
     candidates = [
@@ -171,6 +224,7 @@ def find(
         for rank, key in enumerate(ranking.keys, 1)
     ]
     finished = time.perf_counter()
+    method_config = searcher.config | ({"recency": 0.0} if no_recency else {})
 
     return {
         "schema": SCHEMA,
@@ -193,12 +247,13 @@ def find(
             "last_sync_attempt": attempt.isoformat() if (attempt := index.attempted_at()) else None,
             "complete": state.complete,
         },
-        "method": {"name": METHOD.name, "config": searcher.config},
+        "method": {"name": METHOD.name, "config": method_config},
         "timings_ms": {
-            "sync": round((synced - started) * 1000, 1),
+            "sync": round(max(0.0, synced - started - pre_load_s) * 1000, 1),
             "load": round((loaded - synced) * 1000, 1),
+            "model_load": round((pre_load_s + post_load_s) * 1000, 1),
             "embed": round(ranking.timings_ms["embed"], 1),
-            "search": round((finished - loaded) * 1000 - ranking.timings_ms["embed"], 1),
+            "search": round(max(0.0, (finished - model_ready) * 1000 - ranking.timings_ms["embed"]), 1),
             "total": round((finished - started) * 1000, 1),
         },
         "candidates": candidates,
@@ -222,10 +277,18 @@ def text_report(document: dict) -> str:
         )
         days = abs(s["created_days_before"])
         side = "after" if datetime.fromisoformat(c["created"]) > datetime.fromisoformat(query["time"]) else "before"
+        meta: list[str] = []
+        if c.get("fix_versions"):
+            meta.append(f"fix: {', '.join(c['fix_versions'])}")
+        if c.get("parent_key"):
+            meta.append(f"parent: {c['parent_key']}")
+        if c.get("components"):
+            meta.append(f"components: {', '.join(c['components'])}")
         lines += [
             "",
             f"{c['rank']}. {c['key']} [{c['status']} / {c['resolution'] or 'Unresolved'}] {c['summary']}",
             f"   {c['url']}  created {c['created'][:10]} ({days} days {side})",
+            *([f"   {'; '.join(meta)}"] if meta else []),
             f"   signals: {ranks}{extra}",
         ]
     return "\n".join(lines) + "\n"
