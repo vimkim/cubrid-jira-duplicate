@@ -80,6 +80,16 @@ cubrid-jira-dup sweep --out sweep.txt   # 두 번째 실행부터는 저장된 �
 
 같은 구간에 생성된 신규 이슈끼리도 서로 비교하며, 무방향 쌍(`pair_id`)으로 중복 보고를 억제한다. 동기화와 검색이 모두 완료된 경우에만 체크포인트가 앞으로 이동한다.
 
+### 로컬 피드백 기록과 회귀 검사 (`feedback`)
+
+초안 단계에서 중복을 잡아 등록을 접었거나 사후에 누락·오탐이 판명된 사례는 공개 저장소가 아닌 로컬 인덱스 디렉터리(`feedback.jsonl`)에 비공개로 저장해 회귀 테스트셋으로 쓸 수 있다.
+
+```bash
+cubrid-jira-dup feedback add draft.md --match CBRD-27945 --verdict duplicate --rank 1
+cubrid-jira-dup feedback list
+cubrid-jira-dup eval feedback --strict
+```
+
 ### 결과를 읽을 때
 
 - 후보의 URL과 제목, 검색 신호를 읽고 중복·관련 여부를 판단한다. 후보가 0개여도 중복이 없다고 보장하지 않는다.

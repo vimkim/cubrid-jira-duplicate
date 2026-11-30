@@ -12,7 +12,7 @@ from typing import Annotated
 
 import typer
 
-from cbrd_dup import corpus, evaluate, find, search, sweep
+from cbrd_dup import corpus, evaluate, feedback, find, search, sweep
 from cbrd_dup.embed import QUERY_THREADS, Embedder, EmbedError, FastEmbedder, default_threads, query_threads
 from cbrd_dup.index import Index, default_index_dir
 from cbrd_dup.jira import JiraClient, JiraError
@@ -37,6 +37,11 @@ measure = typer.Typer(
 app.add_typer(measure, name="measure")
 eval_app = typer.Typer(no_args_is_help=True, help="Measure search methods offline against the gold pairs.")
 app.add_typer(eval_app, name="eval")
+feedback_app = typer.Typer(
+    no_args_is_help=True,
+    help="Record and inspect local duplicate-check feedback (stored privately in the index directory).",
+)
+app.add_typer(feedback_app, name="feedback")
 
 DataDirOption = Annotated[
     Path,
@@ -413,3 +418,181 @@ def eval_candidates_command(
         if out is not None:
             document = evaluate.document(run, pairs, sides, baseline, snapshot, searcher.config | {"mask": mask})
             write_text_atomic(out, json.dumps(document, ensure_ascii=False, indent=1) + "\n")
+
+
+@feedback_app.command("add")
+def feedback_add_command(
+    source: Annotated[
+        str | None,
+        typer.Argument(
+            help="A Markdown draft (first `# ` line is the title), a CBRD issue key, or a JIRA browse URL."
+        ),
+    ] = None,
+    title: Annotated[str | None, typer.Option("--title", help="The title; the body is read from stdin.")] = None,
+    match: Annotated[
+        str, typer.Option("--match", help="Matched or missed CBRD issue key or JIRA browse URL.")
+    ] = ...,
+    verdict: Annotated[
+        str,
+        typer.Option("--verdict", help=f"Feedback role: {', '.join(feedback.VERDICTS)}."),
+    ] = "duplicate",
+    note: Annotated[str, typer.Option("--note", help="Short explanation of why this verdict applies.")] = "",
+    rank: Annotated[int | None, typer.Option("--rank", min=1, help="Observed rank at the time of check.")] = None,
+    at: Annotated[
+        str | None,
+        typer.Option("--at", help="Recorded timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, or ISO-8601; naive uses +0900)."),
+    ] = None,
+    max_chars: Annotated[
+        int, typer.Option("--max-chars", min=1, help="Refuse a draft or stdin body longer than this many characters.")
+    ] = find.DRAFT_MAX_CHARS,
+    file: Annotated[
+        Path | None, typer.Option("--file", help="Feedback JSONL path (default: <index-dir>/feedback.jsonl).")
+    ] = None,
+    index_dir: IndexDirOption = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Write the saved feedback entry as JSON.")] = False,
+) -> None:
+    """Record a real-world duplicate-check case privately in the local feedback store."""
+    if verdict not in feedback.VERDICTS:
+        raise typer.BadParameter(
+            f"unknown verdict {verdict!r}; choose from {', '.join(feedback.VERDICTS)}", param_hint="--verdict"
+        )
+    resolved_dir = index_dir or default_index_dir()
+    target_path = file or feedback.default_feedback_path(resolved_dir)
+    try:
+        entry = feedback.make_entry(
+            source=source,
+            title=title,
+            stdin=sys.stdin.read,
+            max_chars=max_chars,
+            match=match,
+            verdict=verdict,  # type: ignore[arg-type]
+            note=note,
+            observed_rank=rank,
+            at=at,
+            index_loader=lambda: Index(resolved_dir),
+            clock=now_clock,
+        )
+        saved, created = feedback.upsert_entry(target_path, entry)
+    except find.InputError as err:
+        typer.echo(f"error: {err}", err=True)
+        raise typer.Exit(2) from err
+    except sqlite3.OperationalError as err:
+        typer.echo(f"error: {err}", err=True)
+        raise typer.Exit(2) from err
+
+    if as_json:
+        payload = saved.model_dump(mode="json") | {"created": created, "path": str(target_path)}
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=1))
+    else:
+        action = "Added" if created else "Updated"
+        typer.echo(f"{action} feedback {saved.id} [{saved.verdict}] -> {saved.candidate_key} in {target_path}")
+
+
+@feedback_app.command("list")
+def feedback_list_command(
+    verdict: Annotated[
+        str | None,
+        typer.Option("--verdict", help=f"Filter by verdict: {', '.join(feedback.VERDICTS)}."),
+    ] = None,
+    file: Annotated[
+        Path | None, typer.Option("--file", help="Feedback JSONL path (default: <index-dir>/feedback.jsonl).")
+    ] = None,
+    index_dir: IndexDirOption = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Write entries as a JSON array.")] = False,
+) -> None:
+    """List locally recorded feedback entries."""
+    if verdict is not None and verdict not in feedback.VERDICTS:
+        raise typer.BadParameter(
+            f"unknown verdict {verdict!r}; choose from {', '.join(feedback.VERDICTS)}", param_hint="--verdict"
+        )
+    target_path = file or feedback.default_feedback_path(index_dir)
+    entries = feedback.load_entries(target_path)
+    if verdict is not None:
+        entries = [item for item in entries if item.verdict == verdict]
+    if as_json:
+        typer.echo(json.dumps([item.model_dump(mode="json") for item in entries], ensure_ascii=False, indent=1))
+    else:
+        typer.echo(feedback.list_report(entries, target_path), nl=False)
+
+
+@feedback_app.command("remove")
+def feedback_remove_command(
+    entry_id: Annotated[str, typer.Argument(help="Feedback entry ID or unique prefix to remove.")],
+    file: Annotated[
+        Path | None, typer.Option("--file", help="Feedback JSONL path (default: <index-dir>/feedback.jsonl).")
+    ] = None,
+    index_dir: IndexDirOption = None,
+) -> None:
+    """Remove a locally recorded feedback entry by ID or unique prefix."""
+    target_path = file or feedback.default_feedback_path(index_dir)
+    try:
+        removed = feedback.remove_entry(target_path, entry_id)
+    except find.InputError as err:
+        typer.echo(f"error: {err}", err=True)
+        raise typer.Exit(2) from err
+    typer.echo(f"Removed feedback {removed.id} ({removed.candidate_key}) from {target_path}")
+
+
+@eval_app.command("feedback")
+def eval_feedback_command(
+    file: Annotated[
+        Path | None, typer.Option("--file", help="Feedback JSONL path (default: <index-dir>/feedback.jsonl).")
+    ] = None,
+    index_dir: IndexDirOption = None,
+    method: Annotated[str, typer.Option("--method", help=f"One of: {', '.join(search.METHODS)}.")] = "hybrid",
+    mask: Annotated[
+        str, typer.Option("--mask", help="Hide CBRD-<n> keys only (keys) or also identifiers like cbrd_27516.")
+    ] = "identifiers",
+    no_recency: Annotated[
+        bool, typer.Option("--no-recency", help="Disable the recency boost when scoring feedback cases.")
+    ] = False,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Exit 1 if any evaluated `duplicate` feedback falls outside top 10.")
+    ] = False,
+    threads: ThreadsOption = None,
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Also write the feedback evaluation report as JSON.")
+    ] = None,
+) -> None:
+    """Evaluate the local search index against locally recorded feedback entries (offline)."""
+    if method not in search.METHODS:
+        raise typer.BadParameter(
+            f"unknown method {method!r}; choose from {', '.join(search.METHODS)}", param_hint="--method"
+        )
+    if mask not in evaluate.MASKS:
+        raise typer.BadParameter(f"unknown mask {mask!r}; choose from {', '.join(evaluate.MASKS)}", param_hint="--mask")
+    resolved_dir = index_dir or default_index_dir()
+    target_path = file or feedback.default_feedback_path(resolved_dir)
+    if file is not None and not target_path.exists():
+        typer.echo(f"error: {target_path} not found.", err=True)
+        raise typer.Exit(1)
+    entries = feedback.load_entries(target_path)
+    if not entries:
+        typer.echo(f"No feedback entries in {target_path}.")
+        return
+    with Index(resolved_dir) as index:
+        if not index.exists():
+            typer.echo(f"error: no index in {index.root}; run `cubrid-jira-dup sync` first.", err=True)
+            raise typer.Exit(1)
+        chosen = search.METHODS[method]
+        embedder = make_embedder(index, threads) if chosen.dense else None
+        if embedder is not None and (index.pending() or index.model() != embedder.model_id):
+            message = f"error: {index.root} lacks {embedder.model_id} vectors; run `cubrid-jira-dup sync` first."
+            typer.echo(message, err=True)
+            raise typer.Exit(1)
+        issues = index.issues()
+        by_key = {i.key: i for i in issues}
+        searcher = search.Searcher(index, chosen, embedder)
+        document = feedback.evaluate_feedback(
+            searcher,
+            entries,
+            by_key,
+            evaluate.MASKS[mask],
+            mask_name=mask,
+            use_recency=not no_recency,
+        )
+    typer.echo(feedback.eval_report(document, target_path), nl=False)
+    if out is not None:
+        write_text_atomic(out, json.dumps(document, ensure_ascii=False, indent=1) + "\n")
+    if strict and document["summary"]["duplicate"]["regressions"]:
+        raise typer.Exit(1)

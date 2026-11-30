@@ -86,6 +86,7 @@ cubrid-jira-dup sweep --out sweep.txt
 
 - `index.db`. 이슈, 검색 행과 벡터, 단어별 posting 목록, 동기화·`sweep` 상태를 담은 SQLite 파일 하나(WAL 모드 및 `busy_timeout = 30000` 적용).
 - `models/`. 내려받은 임베딩 모델.
+- `feedback.jsonl`. `cubrid-jira-dup feedback add`로 저장한 비공개 로컬 피드백 사례(선택).
 
 `sync`, `candidate-find`, `sweep`은 이제 인덱스 디렉터리에 `raw/` 캐시 파일을 쌓지 않는다(원문 응답 캐시는 `measure` 명령만 `--data-dir` 아래 `raw/`에 저장한다). 예전 버전이 남긴 `~/.cache/cubrid-jira-dup/raw/`가 있다면 직접 지워도 무방하다.
 
@@ -152,6 +153,20 @@ cubrid-jira-dup eval candidates --index-dir data/index --gold data/gold-pairs-v2
 
 `--gold`로 다른 정답 쌍 파일을 고를 수 있고, `--errors`를 붙이면 `rank > 10` 미적중 쌍의 채널별 순위 오류 분석 표를 함께 출력한다. `--method bm25`는 lexical 채널만 쓰는 기준선이다. 평가 질의는 질의 이슈의 제목과 설명만 쓰고, 질의 이슈보다 먼저 생성된 이슈와 그 시각 이전에 쓰거나 고친 댓글만 검색한다(요구사항 7.2). 질의 텍스트의 `CBRD-<숫자>` 키와 `cbrd_27516`, `db25833`처럼 이슈 번호를 담은 식별자는 가린다. 초안이 원본을 이미 알면 검색할 필요가 없기 때문이다. `--mask keys`는 `CBRD-<숫자>`만 가린다. `candidate-find`는 아무것도 가리지 않는다.
 
+### 로컬 피드백 기록과 회귀 검증 (`feedback`)
+
+초안 검사에서 중복을 찾아 등록을 접은 사례(`duplicate`), 사후에 발견된 누락(`missed`), 관련(`related`), 오탐(`unrelated`) 사례는 인덱스 디렉터리 아래 `feedback.jsonl`에 로컬 비공개로 보관하고 회귀 검증에 쓸 수 있다.
+
+```bash
+cubrid-jira-dup feedback add draft.md --match CBRD-27945 --verdict duplicate --rank 1 --note "등록 전 차단"
+cubrid-jira-dup feedback add --title "loaddb 느림" --match CBRD-27516 --verdict missed < body.txt
+cubrid-jira-dup feedback list
+cubrid-jira-dup feedback remove <entry-id>
+cubrid-jira-dup eval feedback --strict --out feedback-eval.json
+```
+
+`eval feedback`은 각 사례의 `recorded_at` 이전 이슈만 검색하고 `identifiers` 마스킹을 적용해, `duplicate` 사례가 상위 10위 안에 유지되는지(`--strict` 시 이탈이 있으면 종료 코드 `1`)와 `missed` 회복률·`unrelated` 오탐 수를 보고한다.
+
 ## 수치 다시 계산하기
 
 모든 명령은 공개 REST API를 로그인 없이 읽는다. 저장소 루트에서 실행한다.
@@ -184,7 +199,7 @@ just sync    # 설치된 cubrid-jira-dup을 현재 소스로 갱신한다(just i
 - `jira.py`는 JIRA 접근(익명 조회, 요청 간격, 재시도, 원문 캐시)을 모두 맡는다.
 - `corpus.py`는 이슈 타입과 검색 행을 정의하고 동기화를 한다. `index.py`는 `index.db`를 읽고 쓴다.
 - `embed.py`는 e5-small 임베딩을 맡는다. 테스트는 가짜 임베더를 넣는다.
-- `search.py`는 검색 방식, `find.py`는 `candidate-find`, `sweep.py`는 `sweep`(FR-7 사후 검사), `evaluate.py`는 recall 평가다.
+- `search.py`는 검색 방식, `find.py`는 `candidate-find`, `sweep.py`는 `sweep`(FR-7 사후 검사), `feedback.py`는 로컬 피드백 저장·회귀 평가, `evaluate.py`는 recall 평가다.
 - `measure/`에는 근거 측정 명령이 있다.
 
 ## 데이터

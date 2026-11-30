@@ -96,3 +96,14 @@ Use a table for duplicate, related, and uncertain matches. Include the issue key
 Recommend reusing an existing issue for duplicates, or explaining the difference and linking related issues in a new draft. If none were found, say no duplicate was found among the returned candidates. The search can miss duplicates.
 
 Leave issue creation, edits, comments, links, and labels to a separately authorized write workflow. Report findings without blocking an authorized write. The CLI computes embeddings locally and does not upload draft text.
+
+## Record feedback (local only)
+
+When a check produces a confirmed real-world outcome — especially a draft duplicate caught before filing (`duplicate`), a duplicate missed at filing (`missed`), or a misleading top-10 candidate (`unrelated` or `related`) — offer to record it locally so future search changes can be regression-tested:
+
+```bash
+cubrid-jira-dup feedback add draft.md --match CBRD-28018 --verdict duplicate --rank 2 --note "Caught before filing"
+cubrid-jira-dup feedback add CBRD-28150 --match CBRD-27900 --verdict missed --note "Closed later as duplicate"
+```
+
+Feedback is stored privately alongside the local index (`$CUBRID_JIRA_DUP_HOME/feedback.jsonl` or `~/.cache/cubrid-jira-dup/feedback.jsonl`), never inside a repository or JIRA. Never commit private draft text or `feedback.jsonl` to public repositories. Run `cubrid-jira-dup eval feedback` to check for regressions on saved cases.
