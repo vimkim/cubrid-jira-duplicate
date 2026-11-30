@@ -18,6 +18,16 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", refuse)
 
 
+@pytest.fixture(autouse=True)
+def no_ansi_color(monkeypatch):
+    """Keep Typer/Rich help and error output free of ANSI escapes in CI terminals."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.delenv("CLICOLOR_FORCE", raising=False)
+
+
 @pytest.fixture(scope="session")
 def gold_issues() -> dict:
     """Three duplicate issues and the candidates JIRA shows for them (CBRD-9999 is not visible)."""
