@@ -10,7 +10,19 @@
   </picture>
 </p>
 
-[후보 찾기](#후보-찾기) · [에이전트 skill 설치](#에이전트-skill-설치) · [평가 결과](#평가-결과) · [검색 방식](#검색-방식) · [상세 사용법](docs/usage.md)
+[동작 방식](#동작-방식) · [후보 찾기](#후보-찾기) · [에이전트 skill 설치](#에이전트-skill-설치) · [평가 결과](#평가-결과) · [검색 방식](#검색-방식) · [상세 사용법](docs/usage.md)
+
+## 동작 방식
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/how-it-works-story-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/how-it-works-story-light.svg">
+    <img src="./assets/readme/how-it-works-story-light.svg" width="100%" alt="상시 데몬 없이 실행 시점 증분 동기화, 로컬 SQLite와 ONNX 임베딩, 5채널 가중 RRF 검색을 거쳐 후보를 제안하는 전체 동작 흐름">
+  </picture>
+</p>
+
+백그라운드에서 상시로 도는 데몬이나 크론은 없으며, `candidate-find`나 `sweep`을 호출할 때마다 직전 `synced_at - 10분` 이후 변경된 이슈·댓글만(`updated >= ...`) 익명 REST API로 증분 동기화한다(`--no-sync`로 생략 가능). 매일 자동 검사가 필요하면 외부 cron이나 systemd 타이머에서 `cubrid-jira-dup sweep`을 호출해 저장된 `sweep_checkpoint` 기준으로 이어서 검사할 수 있다.
 
 ## 검색 결과 예시
 
@@ -122,16 +134,6 @@ cubrid-jira-dup skill로 draft.md와 중복되거나 관련된 CBRD 이슈를 �
 `draft.md` 대신 `CBRD-27944`처럼 기존 이슈 키를 줄 수도 있다. 이 skill은 공개 JIRA를 읽고 결과를 보고한다. 이슈 등록·수정은 별도로 요청한다.
 
 ## 검색 방식
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/how-it-works-story-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/how-it-works-story-light.svg">
-    <img src="./assets/readme/how-it-works-story-light.svg" width="100%" alt="상시 데몬 없이 실행 시점 증분 동기화, 로컬 SQLite와 ONNX 임베딩, 5채널 가중 RRF 검색을 거쳐 후보를 제안하는 전체 동작 흐름">
-  </picture>
-</p>
-
-백그라운드에서 상시로 도는 데몬이나 크론은 없으며, `candidate-find`나 `sweep`을 호출할 때마다 직전 `synced_at - 10분` 이후 변경된 이슈·댓글만(`updated >= ...`) 익명 REST API로 증분 동기화한다(`--no-sync`로 생략 가능). 매일 자동 검사가 필요하면 외부 cron이나 systemd 타이머에서 `cubrid-jira-dup sweep`을 호출해 저장된 `sweep_checkpoint` 기준으로 이어서 검사할 수 있다.
 
 SQLite 인덱스 하나에 이슈 본문, 댓글, 제목과 벡터를 저장한다. GPU나 별도 검색 서버 없이 CPU에서 다섯 검색 순위를 결합한다.
 
